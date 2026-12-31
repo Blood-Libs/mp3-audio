@@ -1,0 +1,90 @@
+/// Error types, big-endian binary helpers, and ISO/IEC 11172-3 CRC-16 (`0x8005` MSB-first).
+namespace mp3_audio
+
+/// Errors returned while parsing, probing, or decoding an MP3 bitstream.
+@derive(Copy, Eq, Show)
+pub enum Mp3Error {
+    UnexpectedEof,
+    NoSyncFound,
+    InvalidHeader,
+    UnsupportedLayer,
+    UnsupportedFreeBitrate,
+    CrcMismatch { expected: u16, actual: u16 },
+    InvalidSideInfo,
+    BigValuesOverflow,
+    ForbiddenBlockType,
+    ReservoirUnderflow,
+    InvalidHuffmanCode,
+    BufferTooSmall { needed: u64, available: u64 },
+    InvalidTag,
+}
+
+/// Read a big-endian `u16` at `pos` (caller must guarantee `pos + 2 <= buf.len()`).
+@inline(always)
+pub fn load_u16_be(buf: [u8], pos: u64) -> u16 {
+    (buf[pos].to_u16() << 8u8) | buf[pos + 1u64].to_u16()
+}
+
+/// Read a big-endian 24-bit unsigned integer at `pos` (`pos + 3 <= buf.len()`).
+@inline(always)
+pub fn load_u24_be(buf: [u8], pos: u64) -> u32 {
+    (buf[pos].to_u32() << 16u8)
+        | (buf[pos + 1u64].to_u32() << 8u8)
+        | buf[pos + 2u64].to_u32()
+}
+
+/// Read a big-endian `u32` at `pos` (`pos + 4 <= buf.len()`).
+@inline(always)
+pub fn load_u32_be(buf: [u8], pos: u64) -> u32 {
+    (buf[pos].to_u32() << 24u8)
+        | (buf[pos + 1u64].to_u32() << 16u8)
+        | (buf[pos + 2u64].to_u32() << 8u8)
+        | buf[pos + 3u64].to_u32()
+}
+
+/// Build the 256-entry MSB-first CRC-16 lookup table for MPEG polynomial `0x8005`
+/// (`x^16 + x^15 + x^2 + 1`) at compile time.
+@overflow(wrap)
+priv fn build_crc16_table() -> [u16; 256] {
+    let table: [u16; 256] = [0u16; 256]
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let c: u16 = i.to_u16() << 8u8
+        let bit: u64 = 0u64
+        while bit < 8u64 {
+            if (c & 0x8000u16) != 0u16 {
+                c = (c << 1u8) ^ 0x8005u16
+            } else {
+                c = c << 1u8
+            }
+            bit += 1u64
+        }
+        table[i] = c
+        i += 1u64
+    }
+    table
+}
+
+priv const CRC16_TABLE: [u16; 256] = build_crc16_table()
+
+/// Update an ISO/IEC 11172-3 CRC-16 (`0x8005` MSB-first) state with a slice of bytes.
+@inline
+@overflow(wrap)
+pub fn crc16_update(crc0: u16, bytes: [u8]) -> u16 {
+    let crc: u16 = crc0
+    let i: u64 = 0u64
+    let n: u64 = bytes.len()
+    while i < n {
+        let idx: u64 = ((crc >> 8u8) ^ bytes[i].to_u16()).to_u64()
+        crc = (crc << 8u8) ^ CRC16_TABLE[idx]
+        i += 1u64
+    }
+    crc
+}
+
+/// Compute ISO/IEC 11172-3 Layer III CRC-16 over header bytes `[2..4]` and the protected
+/// side-information bytes (`side_info`), initialized to `0xFFFF`.
+pub fn crc16_mpeg(header_bytes_2_3: [u8], side_info: [u8]) -> u16 {
+    let c: u16 = crc16_update(0xffffu16, header_bytes_2_3)
+    crc16_update(c, side_info)
+}

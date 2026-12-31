@@ -1,0 +1,18 @@
+/// Pure Blood ISO/IEC 11172-3 & 13818-3 MPEG-1/2/2.5 Audio Layer III (`.mp3`)
+/// frame parser, stream prober, bit-reservoir manager, and complete PCM audio decoder:
+/// zero-allocation ID3v2 skip / ID3v1 tail detection, frame sync & header decoding
+/// (all MPEG-1/2/2.5 sample rates and bitrates, CRC-16 `0x8005` verification),
+/// Xing/Info/LAME and VBRI VBR header probing (`Mp3FrameIter`, `probe_mp3_stream`),
+/// and full Layer III audio decoding (side info, 4 KiB bit reservoir, MPEG-1/2/2.5
+/// scalefactors, all 34 ISO Huffman tables with 6-bit root acceleration, `x^(4/3)`
+/// LUT requantization, M/S & Intensity Stereo, short-block reorder, antialias,
+/// hybrid IMDCT-36/12 with overlap-add, Lee 32-point fast DCT-II, and ring-buffered
+/// 512-tap polyphase synthesis into `f32` PCM) with zero per-frame heap allocations.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// compatible with native LLVM, BIR VM, and freestanding `wasm32-unknown-unknown`.
+Package {
+    name: "mp3_audio"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

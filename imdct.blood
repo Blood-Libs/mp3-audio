@@ -1,0 +1,757 @@
+/// MPEG Layer III DSP pipeline:
+/// - LUT-accelerated requantization (`POW43_LUT` + exact quarter-power `exp2_quarter`),
+/// - Short-block reordering,
+/// - Mid-Side (M/S) and MPEG-1 / MPEG-2 / MPEG-2.5 Intensity Stereo,
+/// - Antialias butterflies,
+/// - Hybrid filterbank (symmetric IMDCT-36, ISO overlap-add IMDCT-12, zero-band fast path,
+///   frequency inversion),
+/// - Polyphase synthesis filterbank (Byeong Gi Lee 32-point fast DCT-II + 1024-float ring
+///   buffer + fused single-pass Table B.3 window `SYNTH_WINDOW[512]`).
+namespace mp3_audio
+
+/// Exact quarter-integer power of two `2^(k / 4)` in `f64` using IEEE-754 exponent
+/// construction + 4-entry fractional lookup table (zero calls to `pow`).
+@inline(always)
+priv fn exp2_quarter(k: i32) -> f64 {
+    let rem: i32 = k & 3i32
+    let q: i32 = (k - rem) / 4i32
+    if q < -1022i32 {
+        return 0.0f64
+    }
+    if q > 1023i32 {
+        return std.f64.MAX
+    }
+    let pow2_q: f64 = std.f64.from_bits((q + 1023i32).to_u64() << 52u8)
+    pow2_q * EXP2_QUARTER_FRAC[rem.to_u64()]
+}
+
+/// Requantize one quantized integer spectral line `v` with precomputed band `gain`.
+@inline(always)
+priv fn requant_line(v: i32, gain: f64) -> f32 {
+    if v == 0i32 {
+        return 0.0f32
+    }
+    let neg: bool = v < 0i32
+    let mag: u64 = (if neg { -v } else { v }).to_u64()
+    let p43: f64 = if mag < 1024u64 {
+        POW43_LUT[mag].to_f64()
+    } else {
+        let mf: f64 = mag.to_f64()
+        mf * std.f64.cbrt(mf)
+    }
+    let r: f32 = (gain * p43).to_f32()
+    if neg { -r } else { r }
+}
+
+/// Requantize one granule-channel from integer Huffman lines `is_in[0..576]` into
+/// `out[0..576]`, hoisting `exp2_quarter` once per scale-factor band.
+priv fn requantize_granule(
+    sr_idx: u8,
+    block_type: BlockType,
+    global_gain: u8,
+    scalefac_scale: bool,
+    preflag: bool,
+    sub_gain0: u8,
+    sub_gain1: u8,
+    sub_gain2: u8,
+    scalefac_l: [u8],
+    scalefac_s: [u8],
+    count1: u64,
+    is_in: [i32],
+    mut out: [f32],
+) {
+    let base_q: i32 = global_gain.to_i32() - 210i32
+    let sf_shift: i32 = if scalefac_scale { 4i32 } else { 2i32 }
+    let sub_gains: [i32; 3] = [
+        sub_gain0.to_i32() * 8i32,
+        sub_gain1.to_i32() * 8i32,
+        sub_gain2.to_i32() * 8i32,
+    ]
+
+    if block_type is .Short | .Mixed {
+        let start_sfb: u64 = 0u64
+        let i: u64 = 0u64
+
+        if block_type is .Mixed {
+            // Subbands 0..2 (36 lines) use long scale-factor bands.
+            let sfb: u64 = 0u64
+            let limit36: u64 = if count1 < 36u64 { count1 } else { 36u64 }
+            while i < limit36 && sfb < 22u64 {
+                let sfb_end: u64 = sfb_long_at(sr_idx, sfb + 1u64)
+                let end_i: u64 = if sfb_end < limit36 { sfb_end } else { limit36 }
+                let pf: i32 = if preflag { PRETAB[sfb].to_i32() } else { 0i32 }
+                let gain: f64 = exp2_quarter(base_q - sf_shift * (scalefac_l[sfb].to_i32() + pf))
+                while i < end_i {
+                    out[i] = requant_line(is_in[i], gain)
+                    i += 1u64
+                }
+                sfb += 1u64
+            }
+            // Start short bands at 36 lines (sfb 3 for 11..48 kHz, sfb 2 for 8 kHz if needed).
+            start_sfb = 3u64
+            while start_sfb > 0u64 && sfb_short_at(sr_idx, start_sfb) * 3u64 > 36u64 {
+                start_sfb -= 1u64
+            }
+            i = sfb_short_at(sr_idx, start_sfb) * 3u64
+        }
+
+        let sfb: u64 = start_sfb
+        while i < count1 && sfb < 13u64 {
+            let win_len: u64 = sfb_short_at(sr_idx, sfb + 1u64) - sfb_short_at(sr_idx, sfb)
+            let win: u64 = 0u64
+            while win < 3u64 && i < count1 {
+                let sf_val: i32 = if sfb < 12u64 {
+                    scalefac_s[sfb * 3u64 + win].to_i32()
+                } else {
+                    0i32
+                }
+                let gain: f64 = exp2_quarter(base_q - sub_gains[win] - sf_shift * sf_val)
+                let k: u64 = 0u64
+                while k < win_len && i < count1 {
+                    out[i] = requant_line(is_in[i], gain)
+                    i += 1u64
+                    k += 1u64
+                }
+                win += 1u64
+            }
+            sfb += 1u64
+        }
+    } else {
+        // Long / Start / Stop block: 22 long scale-factor bands.
+        let sfb: u64 = 0u64
+        let i: u64 = 0u64
+        while i < count1 && sfb < 22u64 {
+            let sfb_end: u64 = sfb_long_at(sr_idx, sfb + 1u64)
+            let end_i: u64 = if sfb_end < count1 { sfb_end } else { count1 }
+            let sf_val: i32 = if sfb < 21u64 { scalefac_l[sfb].to_i32() } else { 0i32 }
+            let pf: i32 = if preflag { PRETAB[sfb].to_i32() } else { 0i32 }
+            let gain: f64 = exp2_quarter(base_q - sf_shift * (sf_val + pf))
+            while i < end_i {
+                out[i] = requant_line(is_in[i], gain)
+                i += 1u64
+            }
+            sfb += 1u64
+        }
+    }
+
+    // Zero tail above count1.
+    let z: u64 = count1
+    while z < 576u64 {
+        out[z] = 0.0f32
+        z += 1u64
+    }
+}
+
+/// Reorder short-block (and upper bands of mixed-block) requantized lines from
+/// `(sfb, win, freq)` order to `(subband, freq, win)` order per ISO/IEC 11172-3 §2.4.3.4.8.
+priv fn reorder_granule(
+    sr_idx: u8,
+    block_type: BlockType,
+    count1: u64,
+    mut samples: [f32],
+    mut tmp: [f32],
+) {
+    if !(block_type is .Short | .Mixed) {
+        return ()
+    }
+    let start_sfb: u64 = if block_type is .Mixed { 3u64 } else { 0u64 }
+    while start_sfb > 0u64 && sfb_short_at(sr_idx, start_sfb) * 3u64 > 36u64 {
+        start_sfb -= 1u64
+    }
+
+    let sfb: u64 = start_sfb
+    while sfb < 13u64 {
+        let sb_start: u64 = sfb_short_at(sr_idx, sfb)
+        let sb_end: u64 = sfb_short_at(sr_idx, sfb + 1u64)
+        let base: u64 = sb_start * 3u64
+        if base >= count1 {
+            break
+        }
+        let win_len: u64 = sb_end - sb_start
+        let src: u64 = base
+        let win: u64 = 0u64
+        while win < 3u64 {
+            let j: u64 = 0u64
+            while j < win_len {
+                tmp[j * 3u64 + win] = samples[src]
+                src += 1u64
+                j += 1u64
+            }
+            win += 1u64
+        }
+        let total: u64 = win_len * 3u64
+        let k: u64 = 0u64
+        while k < total {
+            samples[base + k] = tmp[k]
+            k += 1u64
+        }
+        sfb += 1u64
+    }
+}
+
+/// Apply intensity stereo scaling ratios to a range `[start..end)` of `(ch0, ch1)`.
+priv fn apply_is_band(
+    is_v1: bool,
+    is_pos: u8,
+    is_illegal: u8,
+    scalefac_compress: u16,
+    start: u64,
+    end: u64,
+    mut ch0: [f32],
+    mut ch1: [f32],
+) {
+    if is_pos >= is_illegal {
+        return ()
+    }
+    let ratio_l: f32 = 1.0f32
+    let ratio_r: f32 = 1.0f32
+    if is_v1 {
+        let p: u64 = is_pos.to_u64()
+        if p < 7u64 {
+            ratio_l = IS_RATIO_L_V1[p]
+            ratio_r = IS_RATIO_R_V1[p]
+        } else {
+            return ()
+        }
+    } else {
+        // ISO/IEC 13818-3 MPEG-2/2.5 intensity stereo:
+        // Odd is_pos attenuates left; even is_pos attenuates right.
+        let scale_exp: u64 = ((is_pos.to_u64() + 1u64) >> 1u8) << (scalefac_compress & 1u16).to_u8()
+        let idx: u64 = if scale_exp < 33u64 { scale_exp } else { 32u64 }
+        let k: f32 = LFS_IS_RATIOS[idx]
+        if (is_pos & 1u8) != 0u8 {
+            ratio_l = k
+            ratio_r = 1.0f32
+        } else {
+            ratio_l = 1.0f32
+            ratio_r = k
+        }
+    }
+
+    let i: u64 = start
+    while i < end {
+        let m: f32 = ch0[i]
+        ch0[i] = m * ratio_l
+        ch1[i] = m * ratio_r
+        i += 1u64
+    }
+}
+
+/// Process joint-stereo Mid-Side (M/S) and Intensity Stereo (ISO 11172-3 & 13818-3).
+/// Note: Intensity stereo positions live in channel 1's scalefactors per ISO 11172-3 §2.4.3.4.9.3.
+priv fn process_stereo(
+    header: FrameHeader,
+    block_type: BlockType,
+    scalefac_compress_ch1: u16,
+    scalefac_l_ch1: [u8],
+    scalefac_s_ch1: [u8],
+    count1_ch0: u64,
+    count1_ch1: u64,
+    mut ch0: [f32],
+    mut ch1: [f32],
+) {
+    let ms_on: bool = header.is_ms_stereo()
+    let is_on: bool = header.is_intensity_stereo()
+    if !ms_on && !is_on {
+        return ()
+    }
+
+    // M/S stereo applies below the intensity-stereo boundary (or across all non-zero lines if !is_on).
+    let max_pos: u64 = if count1_ch0 > count1_ch1 { count1_ch0 } else { count1_ch1 }
+    if ms_on {
+        let ms_end: u64 = if is_on { count1_ch1 } else { max_pos }
+        let i: u64 = 0u64
+        while i < ms_end {
+            let mid: f32 = ch0[i]
+            let side: f32 = ch1[i]
+            ch0[i] = (mid + side) * FRAC_1_SQRT_2
+            ch1[i] = (mid - side) * FRAC_1_SQRT_2
+            i += 1u64
+        }
+    }
+
+    if is_on {
+        let sr_idx: u8 = header.sample_rate_index
+        let is_v1: bool = header.version is .V1
+        let is_illegal: u8 = if is_v1 { 7u8 } else { 255u8 }
+
+        if block_type is .Short | .Mixed {
+            let short_start: u64 = 0u64
+            if block_type is .Mixed {
+                let sfb: u64 = 0u64
+                while sfb < 8u64 {
+                    let s0: u64 = sfb_long_at(sr_idx, sfb)
+                    let s1: u64 = sfb_long_at(sr_idx, sfb + 1u64)
+                    if s0 >= 36u64 { break }
+                    if s0 >= count1_ch1 {
+                        apply_is_band(
+                            is_v1, scalefac_l_ch1[sfb], is_illegal, scalefac_compress_ch1,
+                            s0, s1, mut ch0, mut ch1,
+                        )
+                    }
+                    sfb += 1u64
+                }
+                short_start = 3u64
+            }
+            let sfb: u64 = short_start
+            while sfb < 12u64 {
+                let sb0: u64 = sfb_short_at(sr_idx, sfb)
+                let sb1: u64 = sfb_short_at(sr_idx, sfb + 1u64)
+                let win_len: u64 = sb1 - sb0
+                if sb0 * 3u64 >= count1_ch1 {
+                    let win: u64 = 0u64
+                    while win < 3u64 {
+                        let start: u64 = sb0 * 3u64 + win_len * win
+                        apply_is_band(
+                            is_v1, scalefac_s_ch1[sfb * 3u64 + win], is_illegal, scalefac_compress_ch1,
+                            start, start + win_len, mut ch0, mut ch1,
+                        )
+                        win += 1u64
+                    }
+                }
+                sfb += 1u64
+            }
+        } else {
+            let sfb: u64 = 0u64
+            while sfb < 21u64 {
+                let s0: u64 = sfb_long_at(sr_idx, sfb)
+                let s1: u64 = sfb_long_at(sr_idx, sfb + 1u64)
+                if s0 >= count1_ch1 {
+                    apply_is_band(
+                        is_v1, scalefac_l_ch1[sfb], is_illegal, scalefac_compress_ch1,
+                        s0, s1, mut ch0, mut ch1,
+                    )
+                }
+                sfb += 1u64
+            }
+        }
+    }
+}
+
+/// ISO/IEC 11172-3 §2.4.3.4.10 antialias butterflies on subband boundaries.
+priv fn antialias(block_type: BlockType, mut samples: [f32]) {
+    let sblim: u64 = match block_type {
+        .Short => return (),
+        .Mixed => 2u64,
+        _ => 32u64,
+    }
+    let sb: u64 = 1u64
+    while sb < sblim {
+        let mid: u64 = sb * 18u64
+        let i: u64 = 0u64
+        while i < 8u64 {
+            let li: u64 = mid - 1u64 - i
+            let ui: u64 = mid + i
+            let sl: f32 = samples[li]
+            let su: f32 = samples[ui]
+            let cs: f32 = ANTIALIAS_CS[i]
+            let ca: f32 = ANTIALIAS_CA[i]
+            samples[li] = sl * cs - su * ca
+            samples[ui] = su * cs + sl * ca
+            i += 1u64
+        }
+        sb += 1u64
+    }
+}
+
+/// Hybrid filterbank (IMDCT-36 for long/start/stop blocks + ISO overlap-add IMDCT-12
+/// for short blocks + overlap-add with previous granule + odd-subband frequency inversion).
+priv fn hybrid_synthesis(
+    block_type: BlockType,
+    mut overlap: [f32],
+    mut samples: [f32],
+) {
+    let raw: [f32; 36] = [0.0f32; 36]
+    let sb: u64 = 0u64
+    while sb < 32u64 {
+        let base: u64 = sb * 18u64
+        let odd_sb: bool = (sb & 1u64) != 0u64
+
+        // Zero-subband fast path: if all 18 spectral lines are 0.0, IMDCT output is 0.0.
+        let non_zero: bool = false
+        let z: u64 = 0u64
+        while z < 18u64 {
+            if samples[base + z] != 0.0f32 {
+                non_zero = true
+                break
+            }
+            z += 1u64
+        }
+
+        if !non_zero {
+            let i: u64 = 0u64
+            while i < 18u64 {
+                let v: f32 = overlap[base + i]
+                overlap[base + i] = 0.0f32
+                samples[base + i] = if odd_sb && (i & 1u64) != 0u64 { -v } else { v }
+                i += 1u64
+            }
+            sb += 1u64
+            continue
+        }
+
+        let win_kind: u64 = match block_type {
+            .Long => 0u64,
+            .Start => 1u64,
+            .Short => 2u64,
+            .Mixed => if sb < 2u64 { 0u64 } else { 2u64 },
+            .Stop => 3u64,
+        }
+        let win_base: u64 = win_kind * 36u64
+
+        if win_kind == 2u64 {
+            // Short block: three overlapped 12-point IMDCTs with exact half-symmetry.
+            let k: u64 = 0u64
+            while k < 36u64 {
+                raw[k] = 0.0f32
+                k += 1u64
+            }
+            let w: u64 = 0u64
+            while w < 3u64 {
+                let x0: f32 = samples[base + w]
+                let x1: f32 = samples[base + w + 3u64]
+                let x2: f32 = samples[base + w + 6u64]
+                let x3: f32 = samples[base + w + 9u64]
+                let x4: f32 = samples[base + w + 12u64]
+                let x5: f32 = samples[base + w + 15u64]
+                let out_off: u64 = 6u64 * w + 6u64
+
+                // p in 0..3 (and symmetric 5 - p = -sum)
+                let p: u64 = 0u64
+                while p < 3u64 {
+                    let r: u64 = p * 6u64
+                    let sum: f32 = x0 * COS_N12_HALF[r]
+                        + x1 * COS_N12_HALF[r + 1u64]
+                        + x2 * COS_N12_HALF[r + 2u64]
+                        + x3 * COS_N12_HALF[r + 3u64]
+                        + x4 * COS_N12_HALF[r + 4u64]
+                        + x5 * COS_N12_HALF[r + 5u64]
+                    raw[out_off + p] += sum * IMDCT_WIN[win_base + p]
+                    let sym: u64 = 5u64 - p
+                    raw[out_off + sym] += (-sum) * IMDCT_WIN[win_base + sym]
+                    p += 1u64
+                }
+                // p in 6..9 (and symmetric 17 - p = +sum)
+                p = 0u64
+                while p < 3u64 {
+                    let r: u64 = (p + 3u64) * 6u64
+                    let sum: f32 = x0 * COS_N12_HALF[r]
+                        + x1 * COS_N12_HALF[r + 1u64]
+                        + x2 * COS_N12_HALF[r + 2u64]
+                        + x3 * COS_N12_HALF[r + 3u64]
+                        + x4 * COS_N12_HALF[r + 4u64]
+                        + x5 * COS_N12_HALF[r + 5u64]
+                    let p0: u64 = p + 6u64
+                    let p1: u64 = 11u64 - p
+                    raw[out_off + p0] += sum * IMDCT_WIN[win_base + p0]
+                    raw[out_off + p1] += sum * IMDCT_WIN[win_base + p1]
+                    p += 1u64
+                }
+                w += 1u64
+            }
+        } else {
+            // Long / Start / Stop block: exact half-symmetric 36-point IMDCT (18 dot products).
+            let x0: f32 = samples[base]
+            let x1: f32 = samples[base + 1u64]
+            let x2: f32 = samples[base + 2u64]
+            let x3: f32 = samples[base + 3u64]
+            let x4: f32 = samples[base + 4u64]
+            let x5: f32 = samples[base + 5u64]
+            let x6: f32 = samples[base + 6u64]
+            let x7: f32 = samples[base + 7u64]
+            let x8: f32 = samples[base + 8u64]
+            let x9: f32 = samples[base + 9u64]
+            let x10: f32 = samples[base + 10u64]
+            let x11: f32 = samples[base + 11u64]
+            let x12: f32 = samples[base + 12u64]
+            let x13: f32 = samples[base + 13u64]
+            let x14: f32 = samples[base + 14u64]
+            let x15: f32 = samples[base + 15u64]
+            let x16: f32 = samples[base + 16u64]
+            let x17: f32 = samples[base + 17u64]
+
+            let p: u64 = 0u64
+            while p < 9u64 {
+                let r: u64 = p * 18u64
+                let sum: f32 = x0 * COS_N36_HALF[r]
+                    + x1 * COS_N36_HALF[r + 1u64]
+                    + x2 * COS_N36_HALF[r + 2u64]
+                    + x3 * COS_N36_HALF[r + 3u64]
+                    + x4 * COS_N36_HALF[r + 4u64]
+                    + x5 * COS_N36_HALF[r + 5u64]
+                    + x6 * COS_N36_HALF[r + 6u64]
+                    + x7 * COS_N36_HALF[r + 7u64]
+                    + x8 * COS_N36_HALF[r + 8u64]
+                    + x9 * COS_N36_HALF[r + 9u64]
+                    + x10 * COS_N36_HALF[r + 10u64]
+                    + x11 * COS_N36_HALF[r + 11u64]
+                    + x12 * COS_N36_HALF[r + 12u64]
+                    + x13 * COS_N36_HALF[r + 13u64]
+                    + x14 * COS_N36_HALF[r + 14u64]
+                    + x15 * COS_N36_HALF[r + 15u64]
+                    + x16 * COS_N36_HALF[r + 16u64]
+                    + x17 * COS_N36_HALF[r + 17u64]
+                raw[p] = sum * IMDCT_WIN[win_base + p]
+                let sym: u64 = 17u64 - p
+                raw[sym] = (-sum) * IMDCT_WIN[win_base + sym]
+                p += 1u64
+            }
+
+            p = 0u64
+            while p < 9u64 {
+                let r: u64 = (p + 9u64) * 18u64
+                let sum: f32 = x0 * COS_N36_HALF[r]
+                    + x1 * COS_N36_HALF[r + 1u64]
+                    + x2 * COS_N36_HALF[r + 2u64]
+                    + x3 * COS_N36_HALF[r + 3u64]
+                    + x4 * COS_N36_HALF[r + 4u64]
+                    + x5 * COS_N36_HALF[r + 5u64]
+                    + x6 * COS_N36_HALF[r + 6u64]
+                    + x7 * COS_N36_HALF[r + 7u64]
+                    + x8 * COS_N36_HALF[r + 8u64]
+                    + x9 * COS_N36_HALF[r + 9u64]
+                    + x10 * COS_N36_HALF[r + 10u64]
+                    + x11 * COS_N36_HALF[r + 11u64]
+                    + x12 * COS_N36_HALF[r + 12u64]
+                    + x13 * COS_N36_HALF[r + 13u64]
+                    + x14 * COS_N36_HALF[r + 14u64]
+                    + x15 * COS_N36_HALF[r + 15u64]
+                    + x16 * COS_N36_HALF[r + 16u64]
+                    + x17 * COS_N36_HALF[r + 17u64]
+                let p0: u64 = p + 18u64
+                let p1: u64 = 35u64 - p
+                raw[p0] = sum * IMDCT_WIN[win_base + p0]
+                raw[p1] = sum * IMDCT_WIN[win_base + p1]
+                p += 1u64
+            }
+        }
+
+        // Overlap-add + save second half + odd-subband frequency inversion.
+        let i: u64 = 0u64
+        while i < 18u64 {
+            let v: f32 = raw[i] + overlap[base + i]
+            overlap[base + i] = raw[i + 18u64]
+            samples[base + i] = if odd_sb && (i & 1u64) != 0u64 { -v } else { v }
+            i += 1u64
+        }
+
+        sb += 1u64
+    }
+}
+
+/// Recursive-unrolled Byeong Gi Lee 8-point DCT-II helper in `f64`.
+@inline(always)
+priv fn dct8_lee(
+    x0: f64, x1: f64, x2: f64, x3: f64, x4: f64, x5: f64, x6: f64, x7: f64,
+    mut dst: [f64],
+    off: u64,
+) {
+    // Stage 8 -> 4
+    let a0: f64 = x0 + x7
+    let a1: f64 = x1 + x6
+    let a2: f64 = x2 + x5
+    let a3: f64 = x3 + x4
+    let b0: f64 = (x0 - x7) * DCT32_TWIDDLES[24u64]
+    let b1: f64 = (x1 - x6) * DCT32_TWIDDLES[25u64]
+    let b2: f64 = (x2 - x5) * DCT32_TWIDDLES[26u64]
+    let b3: f64 = (x3 - x4) * DCT32_TWIDDLES[27u64]
+
+    // 4-point DCT-II on a[0..4]
+    let c0: f64 = a0 + a3
+    let c1: f64 = a1 + a2
+    let c2: f64 = (a0 - a3) * DCT32_TWIDDLES[28u64]
+    let c3: f64 = (a1 - a2) * DCT32_TWIDDLES[29u64]
+    let e0: f64 = c0 + c1
+    let e2: f64 = (c0 - c1) * DCT32_TWIDDLES[30u64]
+    let e3: f64 = (c2 - c3) * DCT32_TWIDDLES[30u64]
+    let e1: f64 = (c2 + c3) + e3
+
+    // 4-point DCT-II on b[0..4]
+    let d0: f64 = b0 + b3
+    let d1: f64 = b1 + b2
+    let d2: f64 = (b0 - b3) * DCT32_TWIDDLES[28u64]
+    let d3: f64 = (b1 - b2) * DCT32_TWIDDLES[29u64]
+    let o0: f64 = d0 + d1
+    let o2: f64 = (d0 - d1) * DCT32_TWIDDLES[30u64]
+    let o3: f64 = (d2 - d3) * DCT32_TWIDDLES[30u64]
+    let o1: f64 = (d2 + d3) + o3
+
+    dst[off] = e0
+    dst[off + 1u64] = o0 + o1
+    dst[off + 2u64] = e1
+    dst[off + 3u64] = o1 + o2
+    dst[off + 4u64] = e2
+    dst[off + 5u64] = o2 + o3
+    dst[off + 6u64] = e3
+    dst[off + 7u64] = o3
+}
+
+/// Byeong Gi Lee 16-point fast DCT-II in `f64` using two 8-point butterflies.
+@inline(always)
+priv fn dct16_lee(src: [f64], src_off: u64, mut dst: [f64], dst_off: u64) {
+    let ev: [f64; 8] = [0.0f64; 8]
+    let od: [f64; 8] = [0.0f64; 8]
+
+    let x0: f64 = src[src_off]
+    let x1: f64 = src[src_off + 1u64]
+    let x2: f64 = src[src_off + 2u64]
+    let x3: f64 = src[src_off + 3u64]
+    let x4: f64 = src[src_off + 4u64]
+    let x5: f64 = src[src_off + 5u64]
+    let x6: f64 = src[src_off + 6u64]
+    let x7: f64 = src[src_off + 7u64]
+    let x8: f64 = src[src_off + 8u64]
+    let x9: f64 = src[src_off + 9u64]
+    let x10: f64 = src[src_off + 10u64]
+    let x11: f64 = src[src_off + 11u64]
+    let x12: f64 = src[src_off + 12u64]
+    let x13: f64 = src[src_off + 13u64]
+    let x14: f64 = src[src_off + 14u64]
+    let x15: f64 = src[src_off + 15u64]
+
+    dct8_lee(
+        x0 + x15, x1 + x14, x2 + x13, x3 + x12,
+        x4 + x11, x5 + x10, x6 + x9, x7 + x8,
+        mut ev, 0u64,
+    )
+    dct8_lee(
+        (x0 - x15) * DCT32_TWIDDLES[16u64],
+        (x1 - x14) * DCT32_TWIDDLES[17u64],
+        (x2 - x13) * DCT32_TWIDDLES[18u64],
+        (x3 - x12) * DCT32_TWIDDLES[19u64],
+        (x4 - x11) * DCT32_TWIDDLES[20u64],
+        (x5 - x10) * DCT32_TWIDDLES[21u64],
+        (x6 - x9) * DCT32_TWIDDLES[22u64],
+        (x7 - x8) * DCT32_TWIDDLES[23u64],
+        mut od, 0u64,
+    )
+
+    let i: u64 = 0u64
+    while i < 7u64 {
+        dst[dst_off + 2u64 * i] = ev[i]
+        dst[dst_off + 2u64 * i + 1u64] = od[i] + od[i + 1u64]
+        i += 1u64
+    }
+    dst[dst_off + 14u64] = ev[7u64]
+    dst[dst_off + 15u64] = od[7u64]
+}
+
+/// Byeong Gi Lee 32-point fast DCT-II computing `d[m] = sum_{j=0..31} s[j] * cos(m*(2j+1)*pi/64)`
+/// in `f64` and populating the 64-element synthesis vector `v_ring[v_pos..v_pos+64]` via exact symmetry.
+@inline
+priv fn polyphase_dct32_into(
+    samples: [f32],
+    ss: u64,
+    mut v_ring: [f32],
+    v_pos: u64,
+) {
+    let ab: [f64; 32] = [0.0f64; 32]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let u: f64 = samples[i * 18u64 + ss].to_f64()
+        let v: f64 = samples[(31u64 - i) * 18u64 + ss].to_f64()
+        ab[i] = u + v
+        ab[16u64 + i] = (u - v) * DCT32_TWIDDLES[i]
+        i += 1u64
+    }
+
+    let ev: [f64; 16] = [0.0f64; 16]
+    let od: [f64; 16] = [0.0f64; 16]
+    dct16_lee(ab, 0u64, mut ev, 0u64)
+    dct16_lee(ab, 16u64, mut od, 0u64)
+
+    let d: [f32; 32] = [0.0f32; 32]
+    i = 0u64
+    while i < 15u64 {
+        d[2u64 * i] = ev[i].to_f32()
+        d[2u64 * i + 1u64] = (od[i] + od[i + 1u64]).to_f32()
+        i += 1u64
+    }
+    d[30u64] = ev[15u64].to_f32()
+    d[31u64] = od[15u64].to_f32()
+
+    // Exact ISO 11172-3 matrixing symmetry:
+    // v[16] = 0, v[48] = -d[0], v[48 - m] = v[48 + m] = -d[m] (m=1..15),
+    // v[32] = -d[16], v[0] = +d[16], v[48 - m] = -d[m] & v[m - 16] = +d[m] (m=17..31).
+    v_ring[v_pos + 16u64] = 0.0f32
+    v_ring[v_pos + 48u64] = -d[0u64]
+    let m: u64 = 1u64
+    while m <= 15u64 {
+        let neg: f32 = -d[m]
+        v_ring[v_pos + 48u64 - m] = neg
+        v_ring[v_pos + 48u64 + m] = neg
+        m += 1u64
+    }
+    v_ring[v_pos + 32u64] = -d[16u64]
+    v_ring[v_pos] = d[16u64]
+    m = 17u64
+    while m <= 31u64 {
+        let val: f32 = d[m]
+        v_ring[v_pos + 48u64 - m] = -val
+        v_ring[v_pos + m - 16u64] = val
+        m += 1u64
+    }
+}
+
+/// 32-subband polyphase synthesis filterbank (ISO/IEC 11172-3 Annex 3-A.2) using a
+/// 1024-float ring buffer (zero shifting) and fused single-pass Table B.3 windowing,
+/// writing 576 PCM samples into `out` starting at `out_base` with `stride` (`1` for
+/// mono/planar, `2` for interleaved stereo). Returns the updated ring-buffer head.
+priv fn subband_synthesis_strided(
+    samples: [f32],
+    mut v_ring: [f32],
+    v_pos0: u64,
+    mut out: [f32],
+    out_base: u64,
+    stride: u64,
+) -> u64 {
+    let v_pos: u64 = v_pos0
+    let ss: u64 = 0u64
+    while ss < 18u64 {
+        v_pos = (v_pos + 960u64) & 1023u64
+        polyphase_dct32_into(samples, ss, mut v_ring, v_pos)
+
+        // Precompute the 16 non-wrapping ring-buffer bases once per 32-sample block.
+        let b0: u64 = v_pos
+        let b1: u64 = (v_pos + 96u64) & 1023u64
+        let b2: u64 = (v_pos + 128u64) & 1023u64
+        let b3: u64 = (v_pos + 224u64) & 1023u64
+        let b4: u64 = (v_pos + 256u64) & 1023u64
+        let b5: u64 = (v_pos + 352u64) & 1023u64
+        let b6: u64 = (v_pos + 384u64) & 1023u64
+        let b7: u64 = (v_pos + 480u64) & 1023u64
+        let b8: u64 = (v_pos + 512u64) & 1023u64
+        let b9: u64 = (v_pos + 608u64) & 1023u64
+        let b10: u64 = (v_pos + 640u64) & 1023u64
+        let b11: u64 = (v_pos + 736u64) & 1023u64
+        let b12: u64 = (v_pos + 768u64) & 1023u64
+        let b13: u64 = (v_pos + 864u64) & 1023u64
+        let b14: u64 = (v_pos + 896u64) & 1023u64
+        let b15: u64 = (v_pos + 992u64) & 1023u64
+
+        let dst: u64 = out_base + (32u64 * ss) * stride
+        let j: u64 = 0u64
+        while j < 32u64 {
+            let sum: f32 = v_ring[b0 + j] * SYNTH_WINDOW[j]
+                + v_ring[b1 + j] * SYNTH_WINDOW[32u64 + j]
+                + v_ring[b2 + j] * SYNTH_WINDOW[64u64 + j]
+                + v_ring[b3 + j] * SYNTH_WINDOW[96u64 + j]
+                + v_ring[b4 + j] * SYNTH_WINDOW[128u64 + j]
+                + v_ring[b5 + j] * SYNTH_WINDOW[160u64 + j]
+                + v_ring[b6 + j] * SYNTH_WINDOW[192u64 + j]
+                + v_ring[b7 + j] * SYNTH_WINDOW[224u64 + j]
+                + v_ring[b8 + j] * SYNTH_WINDOW[256u64 + j]
+                + v_ring[b9 + j] * SYNTH_WINDOW[288u64 + j]
+                + v_ring[b10 + j] * SYNTH_WINDOW[320u64 + j]
+                + v_ring[b11 + j] * SYNTH_WINDOW[352u64 + j]
+                + v_ring[b12 + j] * SYNTH_WINDOW[384u64 + j]
+                + v_ring[b13 + j] * SYNTH_WINDOW[416u64 + j]
+                + v_ring[b14 + j] * SYNTH_WINDOW[448u64 + j]
+                + v_ring[b15 + j] * SYNTH_WINDOW[480u64 + j]
+            out[dst + j * stride] = sum
+            j += 1u64
+        }
+        ss += 1u64
+    }
+    v_pos
+}

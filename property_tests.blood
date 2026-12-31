@@ -1,0 +1,306 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for `Mp3FrameIter`,
+/// `probe_mp3_stream`, `Mp3Decoder.decode_frame_into`, and `Mp3Decoder.decode_frame_planar_into`,
+/// plus `std.Tape` property tests and zero-trap fuzzing on arbitrary and mutated streams.
+namespace mp3_audio
+
+// ---------------------------------------------------------------------------
+// 1. @budget(max_heap_allocs: 0) Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_iter_and_probe(data: [u8]) -> u64 fails { Mp3Error } {
+    let info: Mp3StreamInfo = probe_mp3_stream(data)?
+    let acc: u64 = info.frame_count
+        + info.total_samples
+        + info.duration_ms
+        + info.avg_bitrate_kbps.to_u64()
+        + info.id3v2_bytes
+
+    let it: Mp3FrameIter = Mp3FrameIter.new(data)
+    loop {
+        let .Some(sl) = it.next() else { break }
+        acc += sl.offset + sl.bytes.len() + sl.header.bitrate_kbps.to_u64()
+        if sl.header.has_crc {
+            verify_frame_crc(sl.bytes, sl.header)?
+        }
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_decode_loop(
+    data: [u8],
+    mut dec: Mp3Decoder,
+    mut pcm: [f32],
+) -> u64 fails { Mp3Error } {
+    dec.reset()
+    let it: Mp3FrameIter = Mp3FrameIter.new(data)
+    let total_samples: u64 = 0u64
+    let is_first: bool = true
+    loop {
+        let .Some(sl) = it.next() else { break }
+        if is_first {
+            is_first = false
+            if parse_vbr_header(sl.bytes, sl.header).is_some() {
+                continue
+            }
+        }
+        let info: DecodedFrame = dec.decode_frame_into(sl.bytes, mut pcm)?
+        total_samples += info.pcm_len
+    }
+    total_samples
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_decode_planar(
+    frame: [u8],
+    mut dec: Mp3Decoder,
+    mut left: [f32],
+    mut right: [f32],
+) -> u64 fails { Mp3Error } {
+    dec.reset()
+    let info: DecodedFrame = dec.decode_frame_planar_into(frame, mut left, mut right)?
+    info.pcm_len
+}
+
+priv fn build_budget_test_stream() -> Vec<u8> fails { Mp3Error } {
+    let g0: SynthGranuleSpec = SynthGranuleSpec.silent(186u8)
+    g0.big_values = 16u16
+    g0.count1_quads = 4u16
+    g0.table0 = 7u8
+    g0.table1 = 5u8
+    g0.lines[0u64] = 5i32
+    g0.lines[1u64] = -3i32
+    g0.lines[2u64] = 2i32
+    g0.lines[32u64] = 1i32
+    g0.lines[33u64] = -1i32
+
+    let g_short: SynthGranuleSpec = g0.clone()
+    g_short.block_type = .Short
+    g_short.scalefac_compress = 5u16
+
+    let f_st: Vec<u8> = build_mp3_frame(SynthFrameSpec {
+        version: .V1, bitrate_kbps: 192u16, sample_rate_hz: 44100u32,
+        padding: false, private_bit: false, has_crc: true,
+        channel_mode: .JointStereo, ms_stereo: true, intensity_stereo: false,
+        copyright: false, original: true, emphasis: .None,
+        main_data_begin: 0u16, scfsi0: 0u8, scfsi1: 0u8,
+        granules: [move g0.clone(), move g0.clone(), move g_short.clone(), move g_short],
+    })?
+
+    let stream: Vec<u8> = []
+    stream.push_bytes(build_id3v2_tag(3u8, 0u8, 0u8, [0x41u8, 0x42u8, 0x43u8, 0x44u8]).view_of())
+    stream.push_bytes(build_xing_frame(192u16, 44100u32, .Stereo, false, 3u32, 1878u32, 95u32, 576u16, 1152u16)?.view_of())
+    stream.push_bytes(f_st.view_of())
+    stream.push_bytes(f_st.view_of())
+    stream.push_bytes(f_st.view_of())
+    stream.push_bytes(build_id3v1_tag([0x4du8, 0x50u8, 0x33u8], [0x42u8]).view_of())
+    stream
+}
+
+test "budget_zero_alloc_frame_iter_and_probe" {
+    let stream: Vec<u8> = build_budget_test_stream()?
+    let acc: u64 = zero_alloc_iter_and_probe(stream.view_of())?
+    assert acc > 0u64
+}
+
+test "budget_zero_alloc_decode_frame_into_loop" {
+    let stream: Vec<u8> = build_budget_test_stream()?
+    let dec: Mp3Decoder = Mp3Decoder.new()
+    dec.set_verify_crc(true)
+    let pcm: [f32; 2304] = [0.0f32; 2304]
+    let total: u64 = zero_alloc_decode_loop(stream.view_of(), mut dec, mut pcm)?
+    assert total == 3u64 * 2304u64
+}
+
+test "budget_zero_alloc_decode_frame_planar_into" {
+    let g: SynthGranuleSpec = SynthGranuleSpec.silent(186u8)
+    g.big_values = 10u16
+    g.table0 = 7u8
+    g.lines[0u64] = 4i32
+    g.lines[1u64] = -2i32
+    let frame: Vec<u8> = build_mp3_frame(SynthFrameSpec {
+        version: .V1, bitrate_kbps: 128u16, sample_rate_hz: 44100u32,
+        padding: false, private_bit: false, has_crc: false,
+        channel_mode: .Stereo, ms_stereo: false, intensity_stereo: false,
+        copyright: false, original: true, emphasis: .None,
+        main_data_begin: 0u16, scfsi0: 0u8, scfsi1: 0u8,
+        granules: [move g.clone(), move g.clone(), move g.clone(), move g],
+    })?
+
+    let dec: Mp3Decoder = Mp3Decoder.new()
+    let left: [f32; 1152] = [0.0f32; 1152]
+    let right: [f32; 1152] = [0.0f32; 1152]
+    let n: u64 = zero_alloc_decode_planar(frame.view_of(), mut dec, mut left, mut right)?
+    assert n == 2304u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. std.Tape Property Tests & Zero-Trap Fuzzing
+// ---------------------------------------------------------------------------
+
+test "property_tape_header_roundtrip" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let ver_pick: u64 = tape.pick(3u64)
+    let version: MpegVersion = match ver_pick {
+        0u64 => .V1,
+        1u64 => .V2,
+        _ => .V2_5,
+    }
+    let br_idx: u64 = 1u64 + tape.pick(14u64)
+    let br: u16 = if version is .V1 { BITRATE_V1_L3[br_idx] } else { BITRATE_V2_L23[br_idx] }
+    let sr_off: u64 = tape.pick(3u64)
+    let ver_grp: u64 = match version { .V1 => 0u64, .V2 => 3u64, .V2_5 => 6u64 }
+    let sr: u32 = SAMPLE_RATES[ver_grp + sr_off]
+
+    let pad: bool = tape.pick(2u64) != 0u64
+    let priv_bit: bool = tape.pick(2u64) != 0u64
+    let crc: bool = tape.pick(2u64) != 0u64
+    let cm_pick: u64 = tape.pick(4u64)
+    let cm: ChannelMode = match cm_pick {
+        0u64 => .Stereo,
+        1u64 => .JointStereo,
+        2u64 => .DualChannel,
+        _ => .Mono,
+    }
+    let ms: bool = (cm is .JointStereo) && (tape.pick(2u64) != 0u64)
+    let is_flag: bool = (cm is .JointStereo) && (tape.pick(2u64) != 0u64)
+    let copy_bit: bool = tape.pick(2u64) != 0u64
+    let orig_bit: bool = tape.pick(2u64) != 0u64
+    let emp_pick: u64 = tape.pick(3u64)
+    let emp: Emphasis = match emp_pick {
+        0u64 => .None,
+        1u64 => .FiftyFifteen,
+        _ => .CcitJ17,
+    }
+
+    let raw: [u8; 4] = encode_layer3_header(
+        version, br, sr, pad, priv_bit, crc, cm, ms, is_flag, copy_bit, orig_bit, emp,
+    )?
+    let h: FrameHeader = FrameHeader.parse(raw)?
+    assert h.version == version
+    assert h.layer is .L3
+    assert h.bitrate_kbps == br
+    assert h.sample_rate_hz == sr
+    assert h.padding == pad
+    assert h.private_bit == priv_bit
+    assert h.has_crc == crc
+    assert h.channel_mode == cm
+    assert h.mode_extension.ms_stereo == ms
+    assert h.mode_extension.intensity_stereo == is_flag
+    assert h.copyright == copy_bit
+    assert h.original == orig_bit
+    assert h.emphasis == emp
+}
+
+test "property_tape_huffman_pairs_roundtrip" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let tables: [u8; 10] = [1u8, 2u8, 5u8, 7u8, 10u8, 13u8, 15u8, 16u8, 20u8, 24u8]
+    let t: u8 = tables[tape.pick(10u64)]
+    let lin: u8 = HUFF_LINBITS[t.to_u64()]
+    let max_v: i32 = if t == 1u8 { 1i32 }
+        else if t == 2u8 { 2i32 }
+        else if t == 5u8 { 3i32 }
+        else if t == 7u8 { 5i32 }
+        else if t == 10u8 { 7i32 }
+        else if t <= 15u8 { 15i32 }
+        else {
+            let cap: i32 = 15i32 + ((1u32 << lin) - 1u32).to_i32()
+            if cap > 40i32 { 40i32 } else { cap }
+        }
+    let span: u64 = (max_v * 2i32 + 1i32).to_u64()
+
+    let xs: [i32; 8] = [0i32; 8]
+    let ys: [i32; 8] = [0i32; 8]
+    let bw: BitWriter = bw_new()
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let x: i32 = tape.pick(span).to_i32() - max_v
+        let y: i32 = tape.pick(span).to_i32() - max_v
+        xs[i] = x
+        ys[i] = y
+        encode_huff_pair(mut bw, t, x, y)?
+        i += 1u64
+    }
+    let data: Vec<u8> = bw_finish(mut bw)
+    let br: BitReader = br_new(data.view_of())
+    i = 0u64
+    while i < 8u64 {
+        let pair: (i32, i32) = decode_huff_pair(mut br, t)?
+        assert pair.0 == xs[i] && pair.1 == ys[i]
+        i += 1u64
+    }
+}
+
+test "property_tape_fuzz_zero_traps_arbitrary_and_mutated" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let n: u64 = tape.pick(96u64)
+    let buf: Vec<u8> = Vec.with_capacity_u8(n + 4u64)
+    // Half the trials force a valid MPEG-1 L3 sync prefix to exercise deep side-info/Huffman paths.
+    let force_sync: bool = tape.pick(2u64) != 0u64
+    if force_sync {
+        buf.push(move 0xffu8)
+        buf.push(move 0xfbu8)
+        buf.push(move 0x50u8) // 64 kbps 44.1 kHz -> 208 bytes
+        buf.push(move 0xc0u8) // Mono
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = tape.pick(256u64).to_u8()
+        buf.push(move b)
+        i += 1u64
+    }
+
+    let _ = parse_id3v2_header(buf.view_of())
+    let id3_end: u64 = skip_id3v2(buf.view_of())
+    assert id3_end <= buf.len()
+    let _ = has_id3v1_tail(buf.view_of())
+    let _ = try probe_mp3_stream(buf.view_of())
+
+    let dec: Mp3Decoder = Mp3Decoder.new()
+    let pcm: [f32; 2304] = [0.0f32; 2304]
+    let it: Mp3FrameIter = Mp3FrameIter.new_raw(buf.view_of())
+    let steps: u64 = 0u64
+    while steps < 4u64 {
+        let .Some(sl) = it.next() else { break }
+        let _ = parse_vbr_header(sl.bytes, sl.header)
+        let _ = try verify_frame_crc(sl.bytes, sl.header)
+        let _ = try dec.decode_frame_into(sl.bytes, mut pcm)
+        steps += 1u64
+    }
+    assert it.position() <= buf.len()
+}
+
+test "truncated_prefixes_zero_traps" {
+    let g: SynthGranuleSpec = SynthGranuleSpec.silent(180u8)
+    g.big_values = 8u16
+    g.table0 = 5u8
+    g.lines[0u64] = 2i32
+    g.lines[1u64] = -1i32
+    let frame: Vec<u8> = build_mp3_frame(SynthFrameSpec {
+        version: .V1, bitrate_kbps: 128u16, sample_rate_hz: 44100u32,
+        padding: false, private_bit: false, has_crc: true,
+        channel_mode: .Mono, ms_stereo: false, intensity_stereo: false,
+        copyright: false, original: true, emphasis: .None,
+        main_data_begin: 0u16, scfsi0: 0u8, scfsi1: 0u8,
+        granules: [move g.clone(), move g],
+    })?
+
+    let dec: Mp3Decoder = Mp3Decoder.new()
+    dec.set_verify_crc(true)
+    let pcm: [f32; 1152] = [0.0f32; 1152]
+    let len: u64 = 0u64
+    while len < frame.len() {
+        let prefix: [u8] = frame.view_of()[0u64..len]
+        let r: Result<DecodedFrame, Mp3Error> = try dec.decode_frame_into(prefix, mut pcm)
+        assert r.is_err()
+        len += 1u64
+    }
+    // Full frame succeeds cleanly.
+    dec.reset()
+    let ok: DecodedFrame = dec.decode_frame_into(frame.view_of(), mut pcm)?
+    assert ok.pcm_len == 1152u64
+}

@@ -1,0 +1,913 @@
+/// ISO/IEC 11172-3 & 13818-3 valid MP3 frame, ID3v2/ID3v1 tag, Xing/Info/LAME,
+/// and VBRI bitstream synthesizer for testing, round-trip verification, and
+/// cross-decoder interoperability (readable by both `mp3_audio` and `puremp3 0.1.0`).
+namespace mp3_audio
+
+/// MSB-first bit writer accumulating bits into a byte vector.
+priv struct BitWriter {
+    priv bytes: Vec<u8>
+    priv acc: u64
+    priv bits: u8
+    priv total_bits: u64
+}
+
+priv fn bw_new() -> BitWriter {
+    BitWriter { bytes: [], acc: 0u64, bits: 0u8, total_bits: 0u64 }
+}
+
+@overflow(wrap)
+priv fn bw_put(mut bw: BitWriter, val: u32, n: u8) {
+    if n == 0u8 {
+        return ()
+    }
+    let mask: u64 = if n >= 32u8 { 0xffff_ffffu64 } else { (1u64 << n) - 1u64 }
+    bw.acc = (bw.acc << n) | (val.to_u64() & mask)
+    bw.bits += n
+    bw.total_bits += n.to_u64()
+    while bw.bits >= 8u8 {
+        bw.bits -= 8u8
+        let b: u8 = ((bw.acc >> bw.bits) & 0xffu64).to_u8()
+        bw.bytes.push(move b)
+    }
+}
+
+priv fn bw_finish(mut bw: BitWriter) -> Vec<u8> {
+    if bw.bits > 0u8 {
+        let pad: u8 = 8u8 - bw.bits
+        let b: u8 = ((bw.acc << pad) & 0xffu64).to_u8()
+        bw.bytes.push(move b)
+        bw.bits = 0u8
+    }
+    let out: Vec<u8> = bw.bytes.clone()
+    out
+}
+
+/// Find the exact `(code, bit_len)` for `target_sym` in ISO Huffman table `table_num`
+/// by walking `HUFF_NODES` directly (guarantees 100% encoder/decoder table agreement).
+priv fn find_huff_code(table_num: u8, target_sym: u8) -> (u32, u8) fails { Mp3Error } {
+    let tidx: u64 = table_num.to_u64()
+    if tidx == 33u64 {
+        // ISO Table B: 4-bit inverted codeword.
+        return (((target_sym.to_u32() ^ 0x0fu32) & 0x0fu32), 4u8)
+    }
+    if tidx >= 33u64 {
+        fail .InvalidHuffmanCode
+    }
+    let uid: u8 = HUFF_UNIQUE_ID[tidx]
+    if uid == 255u8 {
+        if target_sym == 0u8 {
+            return (0u32, 0u8)
+        }
+        fail .InvalidHuffmanCode
+    }
+
+    let base: u64 = HUFF_UNIQUE_OFFSETS[uid.to_u64()].to_u64()
+    let stack_pt: [u64; 32] = [0u64; 32]
+    let stack_code: [u32; 32] = [0u32; 32]
+    let stack_len: [u8; 32] = [0u8; 32]
+    let sp: u64 = 1u64
+    stack_pt[0u64] = base
+    stack_code[0u64] = 0u32
+    stack_len[0u64] = 0u8
+
+    while sp > 0u64 {
+        sp -= 1u64
+        let pt: u64 = stack_pt[sp]
+        let code: u32 = stack_code[sp]
+        let len: u8 = stack_len[sp]
+        let entry: u16 = HUFF_NODES[pt]
+        if entry < 0x8000u16 {
+            if (entry & 0xffu16).to_u8() == target_sym {
+                return (code, len)
+            }
+        } else {
+            let right_pt: u64 = pt + (entry & 0x7fffu16).to_u64()
+            let left_pt: u64 = pt + 1u64
+            // Push right child (bit 1), then left child (bit 0).
+            stack_pt[sp] = right_pt
+            stack_code[sp] = (code << 1u8) | 1u32
+            stack_len[sp] = len + 1u8
+            sp += 1u64
+            stack_pt[sp] = left_pt
+            stack_code[sp] = code << 1u8
+            stack_len[sp] = len + 1u8
+            sp += 1u64
+        }
+    }
+    fail .InvalidHuffmanCode
+}
+
+/// Encode one `(x, y)` spectral pair with ISO Huffman table `table_num` (`0..=31`).
+priv fn encode_huff_pair(mut bw: BitWriter, table_num: u8, x: i32, y: i32) -> () fails { Mp3Error } {
+    let tidx: u64 = table_num.to_u64()
+    let linbits: u8 = if tidx < 32u64 { HUFF_LINBITS[tidx] } else { 0u8 }
+    let ax: u32 = (if x < 0i32 { -x } else { x }).to_u32()
+    let ay: u32 = (if y < 0i32 { -y } else { y }).to_u32()
+    let sx: u32 = if ax >= 15u32 && linbits > 0u8 { 15u32 } else { ax }
+    let sy: u32 = if ay >= 15u32 && linbits > 0u8 { 15u32 } else { ay }
+    if sx > 15u32 || sy > 15u32 {
+        fail .InvalidHuffmanCode
+    }
+    let sym: u8 = ((sx << 4u8) | sy).to_u8()
+    let cl: (u32, u8) = find_huff_code(table_num, sym)?
+    bw_put(mut bw, cl.0, cl.1)
+
+    if sx == 15u32 && linbits > 0u8 {
+        bw_put(mut bw, ax - 15u32, linbits)
+    }
+    if ax > 0u32 {
+        bw_put(mut bw, if x < 0i32 { 1u32 } else { 0u32 }, 1u8)
+    }
+    if sy == 15u32 && linbits > 0u8 {
+        bw_put(mut bw, ay - 15u32, linbits)
+    }
+    if ay > 0u32 {
+        bw_put(mut bw, if y < 0i32 { 1u32 } else { 0u32 }, 1u8)
+    }
+    ()
+}
+
+/// Encode one `(v, w, x, y)` `count1` quad (`-1..=1`) using Table A (`false`) or Table B (`true`).
+priv fn encode_huff_quad(
+    mut bw: BitWriter,
+    table_b: bool,
+    v: i32, w: i32, x: i32, y: i32,
+) -> () fails { Mp3Error } {
+    let av: u8 = if v != 0i32 { 1u8 } else { 0u8 }
+    let aw: u8 = if w != 0i32 { 1u8 } else { 0u8 }
+    let ax: u8 = if x != 0i32 { 1u8 } else { 0u8 }
+    let ay: u8 = if y != 0i32 { 1u8 } else { 0u8 }
+    let sym: u8 = (av << 3u8) | (aw << 2u8) | (ax << 1u8) | ay
+    let tnum: u8 = if table_b { 33u8 } else { 32u8 }
+    let cl: (u32, u8) = find_huff_code(tnum, sym)?
+    bw_put(mut bw, cl.0, cl.1)
+    if av != 0u8 { bw_put(mut bw, if v < 0i32 { 1u32 } else { 0u32 }, 1u8) }
+    if aw != 0u8 { bw_put(mut bw, if w < 0i32 { 1u32 } else { 0u32 }, 1u8) }
+    if ax != 0u8 { bw_put(mut bw, if x < 0i32 { 1u32 } else { 0u32 }, 1u8) }
+    if ay != 0u8 { bw_put(mut bw, if y < 0i32 { 1u32 } else { 0u32 }, 1u8) }
+    ()
+}
+
+/// Specification for one granule-channel when synthesizing a valid MP3 frame.
+pub struct SynthGranuleSpec {
+    pub big_values: u16
+    pub count1_quads: u16
+    pub global_gain: u8
+    pub scalefac_compress: u16
+    pub block_type: BlockType
+    pub subblock_gain0: u8
+    pub subblock_gain1: u8
+    pub subblock_gain2: u8
+    pub table0: u8
+    pub table1: u8
+    pub table2: u8
+    pub region0_count: u8
+    pub region1_count: u8
+    pub preflag: bool
+    pub scalefac_scale: bool
+    pub count1_table_b: bool
+    pub scalefac_l: Vec<u8>
+    pub scalefac_s: Vec<u8>
+    pub lines: Vec<i32>
+}
+
+/// Construct a default silent long-block `SynthGranuleSpec`.
+pub fn SynthGranuleSpec.silent(global_gain: u8) -> SynthGranuleSpec {
+    SynthGranuleSpec {
+        big_values: 0u16,
+        count1_quads: 0u16,
+        global_gain,
+        scalefac_compress: 0u16,
+        block_type: .Long,
+        subblock_gain0: 0u8,
+        subblock_gain1: 0u8,
+        subblock_gain2: 0u8,
+        table0: 1u8,
+        table1: 1u8,
+        table2: 1u8,
+        region0_count: 4u8,
+        region1_count: 3u8,
+        preflag: false,
+        scalefac_scale: false,
+        count1_table_b: false,
+        scalefac_l: Vec.filled(21u64, move 0u8),
+        scalefac_s: Vec.filled(36u64, move 0u8),
+        lines: Vec.filled(576u64, move 0i32),
+    }
+}
+
+/// Specification for synthesizing one complete ISO/IEC 11172-3 / 13818-3 Layer III frame.
+pub struct SynthFrameSpec {
+    pub version: MpegVersion
+    pub bitrate_kbps: u16
+    pub sample_rate_hz: u32
+    pub padding: bool
+    pub private_bit: bool
+    pub has_crc: bool
+    pub channel_mode: ChannelMode
+    pub ms_stereo: bool
+    pub intensity_stereo: bool
+    pub copyright: bool
+    pub original: bool
+    pub emphasis: Emphasis
+    pub main_data_begin: u16
+    pub scfsi0: u8
+    pub scfsi1: u8
+    pub granules: Vec<SynthGranuleSpec>
+}
+
+/// Encode the 4-byte MPEG Layer III header for `(version, bitrate_kbps, sample_rate_hz, ...)`.
+priv fn encode_layer3_header(
+    version: MpegVersion,
+    bitrate_kbps: u16,
+    sample_rate_hz: u32,
+    padding: bool,
+    private_bit: bool,
+    has_crc: bool,
+    channel_mode: ChannelMode,
+    ms_stereo: bool,
+    intensity_stereo: bool,
+    copyright: bool,
+    original: bool,
+    emphasis: Emphasis,
+) -> [u8; 4] fails { Mp3Error } {
+    let ver_bits: u8 = match version {
+        .V2_5 => 0u8,
+        .V2 => 2u8,
+        .V1 => 3u8,
+    }
+    let is_v1: bool = version is .V1
+    let br_idx: u8 = 0u8
+    let i: u64 = 1u64
+    while i < 15u64 {
+        let br: u16 = if is_v1 { BITRATE_V1_L3[i] } else { BITRATE_V2_L23[i] }
+        if br == bitrate_kbps {
+            br_idx = i.to_u8()
+            break
+        }
+        i += 1u64
+    }
+    if br_idx == 0u8 {
+        fail .InvalidHeader
+    }
+
+    let ver_group: u64 = match version {
+        .V1 => 0u64,
+        .V2 => 3u64,
+        .V2_5 => 6u64,
+    }
+    let sr_bits: u8 = 3u8
+    let s: u64 = 0u64
+    while s < 3u64 {
+        if SAMPLE_RATES[ver_group + s] == sample_rate_hz {
+            sr_bits = s.to_u8()
+            break
+        }
+        s += 1u64
+    }
+    if sr_bits == 3u8 {
+        fail .InvalidHeader
+    }
+
+    let mode_bits: u8 = match channel_mode {
+        .Stereo => 0u8,
+        .JointStereo => 1u8,
+        .DualChannel => 2u8,
+        .Mono => 3u8,
+    }
+    let mode_ext: u8 = if channel_mode is .JointStereo {
+        (if ms_stereo { 2u8 } else { 0u8 }) | (if intensity_stereo { 1u8 } else { 0u8 })
+    } else {
+        0u8
+    }
+    let emp_bits: u8 = match emphasis {
+        .None => 0u8,
+        .FiftyFifteen => 1u8,
+        .CcitJ17 => 3u8,
+    }
+
+    let b0: u8 = 0xffu8
+    let b1: u8 = 0xe0u8 | (ver_bits << 3u8) | (1u8 << 1u8) | (if has_crc { 0u8 } else { 1u8 })
+    let b2: u8 = (br_idx << 4u8) | (sr_bits << 2u8) | (if padding { 2u8 } else { 0u8 }) | (if private_bit { 1u8 } else { 0u8 })
+    let b3: u8 = (mode_bits << 6u8) | (mode_ext << 4u8) | (if copyright { 8u8 } else { 0u8 }) | (if original { 4u8 } else { 0u8 }) | emp_bits
+    [b0, b1, b2, b3]
+}
+
+/// Encode main-data bits (scalefactors + Huffman `big_values` + `count1`) for one granule-channel,
+/// returning the exact bit count `part2_3_length`.
+priv fn encode_granule_main_data(
+    mut bw: BitWriter,
+    header: FrameHeader,
+    gr: u64,
+    ch: u64,
+    scfsi_ch: u8,
+    spec: SynthGranuleSpec,
+) -> u16 fails { Mp3Error } {
+    let start_bits: u64 = bw.total_bits
+    let is_v1: bool = header.version is .V1
+    let sr_idx: u8 = header.sample_rate_index
+
+    // 1. Scalefactors
+    if is_v1 {
+        let sfc: u64 = (spec.scalefac_compress & 0x0fu16).to_u64()
+        let slen1: u8 = SLEN1_V1[sfc]
+        let slen2: u8 = SLEN2_V1[sfc]
+        if spec.block_type is .Short | .Mixed {
+            let sfb_start: u64 = 0u64
+            if spec.block_type is .Mixed {
+                let sfb: u64 = 0u64
+                while sfb < 8u64 {
+                    if slen1 > 0u8 {
+                        let v: u32 = if sfb < spec.scalefac_l.len() { spec.scalefac_l[sfb].to_u32() } else { 0u32 }
+                        bw_put(mut bw, v, slen1)
+                    }
+                    sfb += 1u64
+                }
+                sfb_start = 3u64
+            }
+            let sfb: u64 = sfb_start
+            while sfb < 6u64 {
+                let win: u64 = 0u64
+                while win < 3u64 {
+                    if slen1 > 0u8 {
+                        let idx: u64 = sfb * 3u64 + win
+                        let v: u32 = if idx < spec.scalefac_s.len() { spec.scalefac_s[idx].to_u32() } else { 0u32 }
+                        bw_put(mut bw, v, slen1)
+                    }
+                    win += 1u64
+                }
+                sfb += 1u64
+            }
+            while sfb < 12u64 {
+                let win: u64 = 0u64
+                while win < 3u64 {
+                    if slen2 > 0u8 {
+                        let idx: u64 = sfb * 3u64 + win
+                        let v: u32 = if idx < spec.scalefac_s.len() { spec.scalefac_s[idx].to_u32() } else { 0u32 }
+                        bw_put(mut bw, v, slen2)
+                    }
+                    win += 1u64
+                }
+                sfb += 1u64
+            }
+        } else {
+            let starts: [u64; 4] = [0u64, 6u64, 11u64, 16u64]
+            let ends: [u64; 4] = [6u64, 11u64, 16u64, 21u64]
+            let g: u64 = 0u64
+            while g < 4u64 {
+                let slen: u8 = if g < 2u64 { slen1 } else { slen2 }
+                let reuse: bool = gr == 1u64 && ((scfsi_ch >> (3u8 - g.to_u8())) & 1u8) != 0u8
+                if !reuse && slen > 0u8 {
+                    let sfb: u64 = starts[g]
+                    let end_sfb: u64 = ends[g]
+                    while sfb < end_sfb {
+                        let v: u32 = if sfb < spec.scalefac_l.len() { spec.scalefac_l[sfb].to_u32() } else { 0u32 }
+                        bw_put(mut bw, v, slen)
+                        sfb += 1u64
+                    }
+                }
+                g += 1u64
+            }
+        }
+    } else {
+        // MPEG-2 / 2.5 scalefactors
+        let is_intensity_ch1: bool = ch == 1u64 && header.is_intensity_stereo()
+        let blk_idx: u64 = match spec.block_type {
+            .Short => 1u64,
+            .Mixed => 2u64,
+            _ => 0u64,
+        }
+        let slen: [u8; 4] = [0u8; 4]
+        let range_idx: u64 = 0u64
+        if is_intensity_ch1 {
+            let sfc: u32 = (spec.scalefac_compress >> 1u8).to_u32()
+            if sfc < 180u32 {
+                slen[0u64] = (sfc / 36u32).to_u8()
+                slen[1u64] = ((sfc % 36u32) / 6u32).to_u8()
+                slen[2u64] = (sfc % 6u32).to_u8()
+                range_idx = 0u64
+            } else if sfc < 244u32 {
+                let d: u32 = sfc - 180u32
+                slen[0u64] = ((d % 64u32) / 16u32).to_u8()
+                slen[1u64] = ((d % 16u32) / 4u32).to_u8()
+                slen[2u64] = (d % 4u32).to_u8()
+                range_idx = 1u64
+            } else {
+                let d: u32 = sfc - 244u32
+                slen[0u64] = (d / 3u32).to_u8()
+                slen[1u64] = (d % 3u32).to_u8()
+                range_idx = 2u64
+            }
+        } else {
+            let sfc: u32 = spec.scalefac_compress.to_u32()
+            if sfc < 400u32 {
+                slen[0u64] = ((sfc >> 4u8) / 5u32).to_u8()
+                slen[1u64] = ((sfc >> 4u8) % 5u32).to_u8()
+                slen[2u64] = ((sfc % 16u32) >> 2u8).to_u8()
+                slen[3u64] = (sfc & 3u32).to_u8()
+                range_idx = 0u64
+            } else if sfc < 500u32 {
+                let d: u32 = sfc - 400u32
+                slen[0u64] = ((d >> 2u8) / 5u32).to_u8()
+                slen[1u64] = ((d >> 2u8) % 5u32).to_u8()
+                slen[2u64] = (d & 3u32).to_u8()
+                range_idx = 1u64
+            } else {
+                let d: u32 = sfc - 500u32
+                slen[0u64] = (d / 3u32).to_u8()
+                slen[1u64] = (d % 3u32).to_u8()
+                range_idx = 2u64
+            }
+        }
+
+        let flat: [u8; 54] = [0u8; 54]
+        let fidx: u64 = 0u64
+        if spec.block_type is .Short | .Mixed {
+            let short_start: u64 = 0u64
+            if spec.block_type is .Mixed {
+                let sfb: u64 = 0u64
+                while sfb < 6u64 {
+                    flat[fidx] = if sfb < spec.scalefac_l.len() { spec.scalefac_l[sfb] } else { 0u8 }
+                    fidx += 1u64
+                    sfb += 1u64
+                }
+                short_start = 3u64
+            }
+            let sfb: u64 = short_start
+            while sfb < 12u64 {
+                let win: u64 = 0u64
+                while win < 3u64 {
+                    let sidx: u64 = sfb * 3u64 + win
+                    flat[fidx] = if sidx < spec.scalefac_s.len() { spec.scalefac_s[sidx] } else { 0u8 }
+                    fidx += 1u64
+                    win += 1u64
+                }
+                sfb += 1u64
+            }
+        } else {
+            let sfb: u64 = 0u64
+            while sfb < 21u64 {
+                flat[fidx] = if sfb < spec.scalefac_l.len() { spec.scalefac_l[sfb] } else { 0u8 }
+                fidx += 1u64
+                sfb += 1u64
+            }
+        }
+
+        let tbl_base: u64 = (blk_idx * 3u64 + range_idx) * 4u64
+        let pos: u64 = 0u64
+        let part: u64 = 0u64
+        while part < 4u64 {
+            let count: u64 = if is_intensity_ch1 {
+                LFS_IS_NR_OF_SFB[tbl_base + part].to_u64()
+            } else {
+                LFS_NR_OF_SFB[tbl_base + part].to_u64()
+            }
+            let bits: u8 = slen[part]
+            let k: u64 = 0u64
+            while k < count && pos < 54u64 {
+                if bits > 0u8 {
+                    bw_put(mut bw, flat[pos].to_u32(), bits)
+                }
+                pos += 1u64
+                k += 1u64
+            }
+            part += 1u64
+        }
+    }
+
+    // 2. Huffman big_values
+    let r1_start: u64 = 36u64
+    let r2_start: u64 = 576u64
+    if !(spec.block_type is .Short | .Mixed) {
+        let r0: u64 = if spec.block_type is .Long { spec.region0_count.to_u64() } else { 7u64 }
+        let r1: u64 = if spec.block_type is .Long { spec.region1_count.to_u64() } else { 13u64 }
+        let i1: u64 = if r0 + 1u64 > 22u64 { 22u64 } else { r0 + 1u64 }
+        let i2: u64 = if r0 + r1 + 2u64 > 22u64 { 22u64 } else { r0 + r1 + 2u64 }
+        r1_start = sfb_long_at(sr_idx, i1)
+        r2_start = sfb_long_at(sr_idx, i2)
+    }
+
+    let is_len: u64 = spec.big_values.to_u64() * 2u64
+    let p: u64 = 0u64
+    while p < is_len {
+        let tnum: u8 = if p < r1_start {
+            spec.table0
+        } else if p < r2_start {
+            spec.table1
+        } else {
+            spec.table2
+        }
+        let x: i32 = if p < spec.lines.len() { spec.lines[p] } else { 0i32 }
+        let y: i32 = if p + 1u64 < spec.lines.len() { spec.lines[p + 1u64] } else { 0i32 }
+        encode_huff_pair(mut bw, tnum, x, y)?
+        p += 2u64
+    }
+
+    // 3. Huffman count1 quads
+    let q: u64 = 0u64
+    let nq: u64 = spec.count1_quads.to_u64()
+    while q < nq && p + 4u64 <= 576u64 {
+        let v: i32 = if p < spec.lines.len() { spec.lines[p] } else { 0i32 }
+        let w: i32 = if p + 1u64 < spec.lines.len() { spec.lines[p + 1u64] } else { 0i32 }
+        let x: i32 = if p + 2u64 < spec.lines.len() { spec.lines[p + 2u64] } else { 0i32 }
+        let y: i32 = if p + 3u64 < spec.lines.len() { spec.lines[p + 3u64] } else { 0i32 }
+        encode_huff_quad(mut bw, spec.count1_table_b, v, w, x, y)?
+        p += 4u64
+        q += 1u64
+    }
+
+    let bits_written: u64 = bw.total_bits - start_bits
+    if bits_written > 4095u64 {
+        fail .InvalidSideInfo
+    }
+    bits_written.to_u16()
+}
+
+/// Write side information bits for `spec` with precomputed `part2_3_lengths[0..4]`.
+priv fn encode_side_info(
+    header: FrameHeader,
+    spec: SynthFrameSpec,
+    part2_3_lengths: [u16; 4],
+) -> Vec<u8> {
+    let bw: BitWriter = bw_new()
+    let is_v1: bool = header.version is .V1
+    let nch: u64 = header.num_channels().to_u64()
+    let ngr: u64 = header.num_granules().to_u64()
+
+    if is_v1 {
+        bw_put(mut bw, spec.main_data_begin.to_u32(), 9u8)
+        bw_put(mut bw, 0u32, if nch == 1u64 { 5u8 } else { 3u8 })
+        bw_put(mut bw, spec.scfsi0.to_u32(), 4u8)
+        if nch == 2u64 {
+            bw_put(mut bw, spec.scfsi1.to_u32(), 4u8)
+        }
+    } else {
+        bw_put(mut bw, spec.main_data_begin.to_u32(), 8u8)
+        bw_put(mut bw, 0u32, if nch == 1u64 { 1u8 } else { 2u8 })
+    }
+
+    let gr: u64 = 0u64
+    while gr < ngr {
+        let ch: u64 = 0u64
+        while ch < nch {
+            let gidx: u64 = gr * nch + ch
+            let gs: SynthGranuleSpec = spec.granules[gidx].clone()
+            bw_put(mut bw, part2_3_lengths[gr * 2u64 + ch].to_u32(), 12u8)
+            bw_put(mut bw, gs.big_values.to_u32(), 9u8)
+            bw_put(mut bw, gs.global_gain.to_u32(), 8u8)
+            bw_put(mut bw, gs.scalefac_compress.to_u32(), if is_v1 { 4u8 } else { 9u8 })
+
+            let ws: bool = !(gs.block_type is .Long)
+            bw_put(mut bw, if ws { 1u32 } else { 0u32 }, 1u8)
+            if ws {
+                let bt_bits: u32 = match gs.block_type {
+                    .Start => 1u32,
+                    .Short | .Mixed => 2u32,
+                    .Stop => 3u32,
+                    .Long => 0u32,
+                }
+                let mixed_bit: u32 = if gs.block_type is .Mixed { 1u32 } else { 0u32 }
+                bw_put(mut bw, bt_bits, 2u8)
+                bw_put(mut bw, mixed_bit, 1u8)
+                bw_put(mut bw, gs.table0.to_u32(), 5u8)
+                bw_put(mut bw, gs.table1.to_u32(), 5u8)
+                bw_put(mut bw, gs.subblock_gain0.to_u32(), 3u8)
+                bw_put(mut bw, gs.subblock_gain1.to_u32(), 3u8)
+                bw_put(mut bw, gs.subblock_gain2.to_u32(), 3u8)
+            } else {
+                bw_put(mut bw, gs.table0.to_u32(), 5u8)
+                bw_put(mut bw, gs.table1.to_u32(), 5u8)
+                bw_put(mut bw, gs.table2.to_u32(), 5u8)
+                bw_put(mut bw, gs.region0_count.to_u32(), 4u8)
+                bw_put(mut bw, gs.region1_count.to_u32(), 3u8)
+            }
+
+            if is_v1 {
+                bw_put(mut bw, if gs.preflag { 1u32 } else { 0u32 }, 1u8)
+            }
+            bw_put(mut bw, if gs.scalefac_scale { 1u32 } else { 0u32 }, 1u8)
+            bw_put(mut bw, if gs.count1_table_b { 1u32 } else { 0u32 }, 1u8)
+            ch += 1u64
+        }
+        gr += 1u64
+    }
+
+    bw_finish(mut bw)
+}
+
+/// Synthesize one standalone valid ISO/IEC 11172-3 or 13818-3 Layer III frame (`main_data_begin == 0`).
+/// Automatically computes `part2_3_length`, optional ISO CRC-16, and exact frame padding.
+pub fn build_mp3_frame(spec: SynthFrameSpec) -> Vec<u8> fails { Mp3Error } {
+    let hdr_bytes: [u8; 4] = encode_layer3_header(
+        spec.version, spec.bitrate_kbps, spec.sample_rate_hz,
+        spec.padding, spec.private_bit, spec.has_crc,
+        spec.channel_mode, spec.ms_stereo, spec.intensity_stereo,
+        spec.copyright, spec.original, spec.emphasis,
+    )?
+    let header: FrameHeader = FrameHeader.parse(hdr_bytes)?
+    let nch: u64 = header.num_channels().to_u64()
+    let ngr: u64 = header.num_granules().to_u64()
+    if spec.granules.len() < ngr * nch {
+        fail .InvalidSideInfo
+    }
+
+    // Encode main_data first to measure exact part2_3_length for each granule-channel.
+    let md_bw: BitWriter = bw_new()
+    let p23: [u16; 4] = [0u16; 4]
+    let gr: u64 = 0u64
+    while gr < ngr {
+        let ch: u64 = 0u64
+        while ch < nch {
+            let scfsi_ch: u8 = if ch == 0u64 { spec.scfsi0 } else { spec.scfsi1 }
+            let gs: SynthGranuleSpec = spec.granules[gr * nch + ch].clone()
+            p23[gr * 2u64 + ch] = encode_granule_main_data(mut md_bw, header, gr, ch, scfsi_ch, gs)?
+            ch += 1u64
+        }
+        gr += 1u64
+    }
+    let main_bytes: Vec<u8> = bw_finish(mut md_bw)
+    let md_cap: u64 = header.main_data_bytes().to_u64()
+    if main_bytes.len() > md_cap {
+        fail .BufferTooSmall { needed: main_bytes.len(), available: md_cap }
+    }
+
+    let side_bytes: Vec<u8> = encode_side_info(header, spec, p23)
+    let out: Vec<u8> = Vec.with_capacity_u8(header.frame_size_bytes.to_u64())
+    out.push(move hdr_bytes[0u64])
+    out.push(move hdr_bytes[1u64])
+    out.push(move hdr_bytes[2u64])
+    out.push(move hdr_bytes[3u64])
+
+    if header.has_crc {
+        let crc: u16 = crc16_mpeg(hdr_bytes[2u64..4u64], side_bytes.view_of())
+        out.push(move (crc >> 8u8).to_u8())
+        out.push(move (crc & 0xffu16).to_u8())
+    }
+    out.push_bytes(side_bytes.view_of())
+    out.push_bytes(main_bytes.view_of())
+
+    let target_len: u64 = header.frame_size_bytes.to_u64()
+    if target_len > out.len() {
+        out.resize_u8(target_len, 0u8)
+    }
+    out
+}
+
+/// Build two consecutive MPEG-1 Layer III frames where the second frame's main data
+/// begins `reservoir_back_bytes` inside the trailing unused bytes of the first frame
+/// (`main_data_begin = reservoir_back_bytes > 0`) to exercise bit-reservoir stitching.
+pub fn build_reservoir_pair(
+    frame0_spec: SynthFrameSpec,
+    frame1_spec: SynthFrameSpec,
+    reservoir_back_bytes: u16,
+) -> Vec<u8> fails { Mp3Error } {
+    let f0: Vec<u8> = build_mp3_frame(frame0_spec)?
+    let hdr1_bytes: [u8; 4] = encode_layer3_header(
+        frame1_spec.version, frame1_spec.bitrate_kbps, frame1_spec.sample_rate_hz,
+        frame1_spec.padding, frame1_spec.private_bit, frame1_spec.has_crc,
+        frame1_spec.channel_mode, frame1_spec.ms_stereo, frame1_spec.intensity_stereo,
+        frame1_spec.copyright, frame1_spec.original, frame1_spec.emphasis,
+    )?
+    let header1: FrameHeader = FrameHeader.parse(hdr1_bytes)?
+    let nch: u64 = header1.num_channels().to_u64()
+    let ngr: u64 = header1.num_granules().to_u64()
+
+    let md_bw: BitWriter = bw_new()
+    let p23: [u16; 4] = [0u16; 4]
+    let gr: u64 = 0u64
+    while gr < ngr {
+        let ch: u64 = 0u64
+        while ch < nch {
+            let scfsi_ch: u8 = if ch == 0u64 { frame1_spec.scfsi0 } else { frame1_spec.scfsi1 }
+            let gs: SynthGranuleSpec = frame1_spec.granules[gr * nch + ch].clone()
+            p23[gr * 2u64 + ch] = encode_granule_main_data(mut md_bw, header1, gr, ch, scfsi_ch, gs)?
+            ch += 1u64
+        }
+        gr += 1u64
+    }
+    let md1: Vec<u8> = bw_finish(mut md_bw)
+    let back: u64 = reservoir_back_bytes.to_u64()
+    if back > f0.len() {
+        fail .ReservoirUnderflow
+    }
+
+    // Place the first `back` bytes of frame 1's main data into the tail of frame 0.
+    let f0_tail_start: u64 = f0.len() - back
+    let i: u64 = 0u64
+    while i < back {
+        f0[f0_tail_start + i] = if i < md1.len() { md1[i] } else { 0u8 }
+        i += 1u64
+    }
+
+    // Write frame 1 with main_data_begin = back and the remainder of md1.
+    let spec1_adj: SynthFrameSpec = SynthFrameSpec {
+        main_data_begin: reservoir_back_bytes,
+        ..frame1_spec.clone()
+    }
+    let side1: Vec<u8> = encode_side_info(header1, spec1_adj, p23)
+    let f1: Vec<u8> = Vec.with_capacity_u8(header1.frame_size_bytes.to_u64())
+    f1.push(move hdr1_bytes[0u64])
+    f1.push(move hdr1_bytes[1u64])
+    f1.push(move hdr1_bytes[2u64])
+    f1.push(move hdr1_bytes[3u64])
+    if header1.has_crc {
+        let crc: u16 = crc16_mpeg(hdr1_bytes[2u64..4u64], side1.view_of())
+        f1.push(move (crc >> 8u8).to_u8())
+        f1.push(move (crc & 0xffu16).to_u8())
+    }
+    f1.push_bytes(side1.view_of())
+    if md1.len() > back {
+        f1.push_bytes(md1.view_of()[back..md1.len()])
+    }
+    let target1: u64 = header1.frame_size_bytes.to_u64()
+    if target1 > f1.len() {
+        f1.resize_u8(target1, 0u8)
+    }
+
+    f0.push_bytes(f1.view_of())
+    f0
+}
+
+/// Build an ID3v2 tag (`"ID3"` + version + flags + 28-bit synchsafe size + payload + optional footer).
+pub fn build_id3v2_tag(major: u8, minor: u8, flags: u8, payload: [u8]) -> Vec<u8> {
+    let sz: u64 = payload.len()
+    let has_footer: bool = (flags & 0x10u8) != 0u8
+    let out: Vec<u8> = Vec.with_capacity_u8(10u64 + sz + (if has_footer { 10u64 } else { 0u64 }))
+    out.push(move 0x49u8)
+    out.push(move 0x44u8)
+    out.push(move 0x33u8)
+    out.push(move major)
+    out.push(move minor)
+    out.push(move flags)
+    out.push(move ((sz >> 21u8) & 0x7fu64).to_u8())
+    out.push(move ((sz >> 14u8) & 0x7fu64).to_u8())
+    out.push(move ((sz >> 7u8) & 0x7fu64).to_u8())
+    out.push(move (sz & 0x7fu64).to_u8())
+    out.push_bytes(payload)
+    if has_footer {
+        // ID3v2.4 footer: "3DI" + same version/flags/size
+        out.push(move 0x33u8)
+        out.push(move 0x44u8)
+        out.push(move 0x49u8)
+        out.push(move major)
+        out.push(move minor)
+        out.push(move flags)
+        out.push(move ((sz >> 21u8) & 0x7fu64).to_u8())
+        out.push(move ((sz >> 14u8) & 0x7fu64).to_u8())
+        out.push(move ((sz >> 7u8) & 0x7fu64).to_u8())
+        out.push(move (sz & 0x7fu64).to_u8())
+    }
+    out
+}
+
+/// Build a 128-byte ID3v1 `"TAG"` trailer.
+pub fn build_id3v1_tag(title: [u8], artist: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(128u64, move 0u8)
+    out[0u64] = 0x54u8
+    out[1u64] = 0x41u8
+    out[2u64] = 0x47u8
+    let i: u64 = 0u64
+    let tl: u64 = if title.len() < 30u64 { title.len() } else { 30u64 }
+    while i < tl {
+        out[3u64 + i] = title[i]
+        i += 1u64
+    }
+    i = 0u64
+    let al: u64 = if artist.len() < 30u64 { artist.len() } else { 30u64 }
+    while i < al {
+        out[33u64 + i] = artist[i]
+        i += 1u64
+    }
+    out
+}
+
+/// Build a valid MPEG-1 Layer III Xing / Info (+ optional LAME encoder delay/padding) metadata frame.
+pub fn build_xing_frame(
+    bitrate_kbps: u16,
+    sample_rate_hz: u32,
+    channel_mode: ChannelMode,
+    is_info: bool,
+    frames: u32,
+    bytes: u32,
+    quality: u32,
+    lame_delay: u16,
+    lame_padding: u16,
+) -> Vec<u8> fails { Mp3Error } {
+    let hdr_bytes: [u8; 4] = encode_layer3_header(
+        .V1, bitrate_kbps, sample_rate_hz, false, false, false,
+        channel_mode, false, false, false, true, .None,
+    )?
+    let header: FrameHeader = FrameHeader.parse(hdr_bytes)?
+    let fsz: u64 = header.frame_size_bytes.to_u64()
+    let out: Vec<u8> = Vec.filled(fsz, move 0u8)
+    out[0u64] = hdr_bytes[0u64]
+    out[1u64] = hdr_bytes[1u64]
+    out[2u64] = hdr_bytes[2u64]
+    out[3u64] = hdr_bytes[3u64]
+
+    let off: u64 = 4u64 + header.side_info_bytes.to_u64()
+    if off + 152u64 > fsz {
+        fail .BufferTooSmall { needed: off + 152u64, available: fsz }
+    }
+    if is_info {
+        out[off] = 0x49u8
+        out[off + 1u64] = 0x6eu8
+        out[off + 2u64] = 0x66u8
+        out[off + 3u64] = 0x6fu8
+    } else {
+        out[off] = 0x58u8
+        out[off + 1u64] = 0x69u8
+        out[off + 2u64] = 0x6eu8
+        out[off + 3u64] = 0x67u8
+    }
+    // Flags = 0x0F (frames | bytes | TOC | quality)
+    out[off + 7u64] = 0x0fu8
+    out[off + 8u64] = ((frames >> 24u8) & 0xffu32).to_u8()
+    out[off + 9u64] = ((frames >> 16u8) & 0xffu32).to_u8()
+    out[off + 10u64] = ((frames >> 8u8) & 0xffu32).to_u8()
+    out[off + 11u64] = (frames & 0xffu32).to_u8()
+    out[off + 12u64] = ((bytes >> 24u8) & 0xffu32).to_u8()
+    out[off + 13u64] = ((bytes >> 16u8) & 0xffu32).to_u8()
+    out[off + 14u64] = ((bytes >> 8u8) & 0xffu32).to_u8()
+    out[off + 15u64] = (bytes & 0xffu32).to_u8()
+
+    // Linear 100-byte TOC
+    let t: u64 = 0u64
+    while t < 100u64 {
+        out[off + 16u64 + t] = ((t * 255u64) / 99u64).to_u8()
+        t += 1u64
+    }
+    out[off + 116u64] = ((quality >> 24u8) & 0xffu32).to_u8()
+    out[off + 117u64] = ((quality >> 16u8) & 0xffu32).to_u8()
+    out[off + 118u64] = ((quality >> 8u8) & 0xffu32).to_u8()
+    out[off + 119u64] = (quality & 0xffu32).to_u8()
+
+    // LAME signature + packed 12-bit delay & 12-bit padding at +21..+24
+    let loff: u64 = off + 120u64
+    out[loff] = 0x4cu8
+    out[loff + 1u64] = 0x41u8
+    out[loff + 2u64] = 0x4du8
+    out[loff + 3u64] = 0x45u8
+    out[loff + 4u64] = 0x33u8
+    out[loff + 5u64] = 0x2eu8
+    out[loff + 6u64] = 0x31u8
+    out[loff + 7u64] = 0x30u8
+    let d: u16 = lame_delay & 0x0fffu16
+    let p: u16 = lame_padding & 0x0fffu16
+    out[loff + 21u64] = (d >> 4u8).to_u8()
+    out[loff + 22u64] = (((d & 0x0fu16) << 4u8) | (p >> 8u8)).to_u8()
+    out[loff + 23u64] = (p & 0xffu16).to_u8()
+    out
+}
+
+/// Build a valid MPEG-1 Layer III Fraunhofer VBRI metadata frame.
+pub fn build_vbri_frame(
+    bitrate_kbps: u16,
+    sample_rate_hz: u32,
+    frames: u32,
+    bytes: u32,
+    quality: u16,
+    delay: u16,
+    toc_entries: u16,
+    toc_scale: u16,
+) -> Vec<u8> fails { Mp3Error } {
+    let hdr_bytes: [u8; 4] = encode_layer3_header(
+        .V1, bitrate_kbps, sample_rate_hz, false, false, false,
+        .Stereo, false, false, false, true, .None,
+    )?
+    let header: FrameHeader = FrameHeader.parse(hdr_bytes)?
+    let fsz: u64 = header.frame_size_bytes.to_u64()
+    let out: Vec<u8> = Vec.filled(fsz, move 0u8)
+    out[0u64] = hdr_bytes[0u64]
+    out[1u64] = hdr_bytes[1u64]
+    out[2u64] = hdr_bytes[2u64]
+    out[3u64] = hdr_bytes[3u64]
+
+    let off: u64 = 36u64
+    out[off] = 0x56u8
+    out[off + 1u64] = 0x42u8
+    out[off + 2u64] = 0x52u8
+    out[off + 3u64] = 0x49u8
+    // version = 1
+    out[off + 5u64] = 1u8
+    out[off + 6u64] = (delay >> 8u8).to_u8()
+    out[off + 7u64] = (delay & 0xffu16).to_u8()
+    out[off + 8u64] = (quality >> 8u8).to_u8()
+    out[off + 9u64] = (quality & 0xffu16).to_u8()
+    out[off + 10u64] = ((bytes >> 24u8) & 0xffu32).to_u8()
+    out[off + 11u64] = ((bytes >> 16u8) & 0xffu32).to_u8()
+    out[off + 12u64] = ((bytes >> 8u8) & 0xffu32).to_u8()
+    out[off + 13u64] = (bytes & 0xffu32).to_u8()
+    out[off + 14u64] = ((frames >> 24u8) & 0xffu32).to_u8()
+    out[off + 15u64] = ((frames >> 16u8) & 0xffu32).to_u8()
+    out[off + 16u64] = ((frames >> 8u8) & 0xffu32).to_u8()
+    out[off + 17u64] = (frames & 0xffu32).to_u8()
+    out[off + 18u64] = (toc_entries >> 8u8).to_u8()
+    out[off + 19u64] = (toc_entries & 0xffu16).to_u8()
+    out[off + 20u64] = (toc_scale >> 8u8).to_u8()
+    out[off + 21u64] = (toc_scale & 0xffu16).to_u8()
+    // entry_bytes = 2, frames_per_entry = 4
+    out[off + 23u64] = 2u8
+    out[off + 25u64] = 4u8
+    out
+}

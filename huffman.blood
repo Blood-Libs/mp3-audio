@@ -1,0 +1,324 @@
+/// Fast zero-allocation MSB-first `BitReader` over `[u8]` and ISO/IEC 11172-3
+/// Layer III Huffman decoder covering all 32 `big_values` tables (with `linbits`)
+/// and both `count1` quad tables (A & B) with 6-bit root LUT acceleration.
+namespace mp3_audio
+
+/// Zero-allocation MSB-first 64-bit buffered bitstream reader over `[u8]`.
+@derive(Copy)
+priv struct BitReader {
+    priv data: [u8]
+    priv byte_pos: u64
+    priv bit_buf: u64
+    priv bit_count: u8
+    priv bits_consumed: u64
+}
+
+priv fn br_new(data: [u8]) -> BitReader {
+    BitReader {
+        data,
+        byte_pos: 0u64,
+        bit_buf: 0u64,
+        bit_count: 0u8,
+        bits_consumed: 0u64,
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn br_refill(mut br: BitReader) {
+    let n: u64 = br.data.len()
+    while br.bit_count <= 56u8 && br.byte_pos < n {
+        let b: u64 = br.data[br.byte_pos].to_u64()
+        let shift: u8 = 56u8 - br.bit_count
+        br.bit_buf = br.bit_buf | (b << shift)
+        br.bit_count += 8u8
+        br.byte_pos += 1u64
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn br_read_bit(mut br: BitReader) -> u32 fails { Mp3Error } {
+    if br.bit_count == 0u8 {
+        br_refill(mut br)
+        if br.bit_count == 0u8 {
+            fail .UnexpectedEof
+        }
+    }
+    let bit: u32 = (br.bit_buf >> 63u8).to_u32()
+    br.bit_buf = br.bit_buf << 1u8
+    br.bit_count -= 1u8
+    br.bits_consumed += 1u64
+    bit
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn br_read_bits(mut br: BitReader, n: u8) -> u32 fails { Mp3Error } {
+    if n == 0u8 {
+        return 0u32
+    }
+    if br.bit_count < n {
+        br_refill(mut br)
+        if br.bit_count < n {
+            fail .UnexpectedEof
+        }
+    }
+    let val: u32 = (br.bit_buf >> (64u8 - n)).to_u32()
+    br.bit_buf = br.bit_buf << n
+    br.bit_count -= n
+    br.bits_consumed += n.to_u64()
+    val
+}
+
+/// Seek directly to an absolute bit offset inside `br.data` (O(1), supports both
+/// forward skipping and rewinding past an overshot `count1` quad).
+@overflow(wrap)
+priv fn br_seek_bit(mut br: BitReader, bit_pos: u64) -> () fails { Mp3Error } {
+    let total_bits: u64 = br.data.len() * 8u64
+    if bit_pos > total_bits {
+        fail .UnexpectedEof
+    }
+    let byte_idx: u64 = bit_pos >> 3u8
+    let rem_bits: u8 = (bit_pos & 7u64).to_u8()
+    br.byte_pos = byte_idx
+    br.bit_buf = 0u64
+    br.bit_count = 0u8
+    br.bits_consumed = byte_idx * 8u64
+    if rem_bits > 0u8 {
+        br_refill(mut br)
+        if br.bit_count < rem_bits {
+            fail .UnexpectedEof
+        }
+        br.bit_buf = br.bit_buf << rem_bits
+        br.bit_count -= rem_bits
+        br.bits_consumed += rem_bits.to_u64()
+    }
+    ()
+}
+
+/// Decode one `(x, y)` pair from ISO Huffman table `table_num` (`0..=31`),
+/// applying `linbits` escapes and sign bits.
+@inline
+@overflow(wrap)
+priv fn decode_huff_pair(mut br: BitReader, table_num: u8) -> (i32, i32) fails { Mp3Error } {
+    let tidx: u64 = table_num.to_u64()
+    if tidx >= 32u64 {
+        fail .InvalidHuffmanCode
+    }
+    let uid: u8 = HUFF_UNIQUE_ID[tidx]
+    if uid == 255u8 {
+        return (0i32, 0i32)
+    }
+
+    if br.bit_count < 32u8 {
+        br_refill(mut br)
+    }
+    let prefix: u64 = br.bit_buf >> 58u8
+    let lut: u16 = HUFF_ROOT6[uid.to_u64() * 64u64 + prefix]
+    let sym: u16 = 0u16
+
+    if lut < 0x8000u16 {
+        let clen: u8 = (lut >> 8u8).to_u8()
+        if br.bit_count < clen {
+            fail .UnexpectedEof
+        }
+        br.bit_buf = br.bit_buf << clen
+        br.bit_count -= clen
+        br.bits_consumed += clen.to_u64()
+        sym = lut & 0xffu16
+    } else {
+        if br.bit_count < 6u8 {
+            fail .UnexpectedEof
+        }
+        br.bit_buf = br.bit_buf << 6u8
+        br.bit_count -= 6u8
+        br.bits_consumed += 6u64
+
+        let pt: u64 = (lut & 0x7fffu16).to_u64()
+        let steps: u64 = 0u64
+        loop {
+            if pt >= 2803u64 {
+                fail .InvalidHuffmanCode
+            }
+            let entry: u16 = HUFF_NODES[pt]
+            if entry < 0x8000u16 {
+                sym = entry
+                break
+            }
+            if br.bit_count == 0u8 {
+                br_refill(mut br)
+                if br.bit_count == 0u8 {
+                    fail .UnexpectedEof
+                }
+            }
+            let bit: u64 = br.bit_buf >> 63u8
+            br.bit_buf = br.bit_buf << 1u8
+            br.bit_count -= 1u8
+            br.bits_consumed += 1u64
+            pt += if bit == 0u64 { 1u64 } else { (entry & 0x7fffu16).to_u64() }
+            steps += 1u64
+            if steps > 24u64 {
+                fail .InvalidHuffmanCode
+            }
+        }
+    }
+
+    let x: i32 = ((sym >> 4u8) & 0x0fu16).to_i32()
+    let y: i32 = (sym & 0x0fu16).to_i32()
+    let linbits: u8 = HUFF_LINBITS[tidx]
+
+    if x == 15i32 && linbits > 0u8 {
+        x += br_read_bits(mut br, linbits)?.to_i32()
+    }
+    if x > 0i32 {
+        if br_read_bit(mut br)? != 0u32 {
+            x = -x
+        }
+    }
+
+    if y == 15i32 && linbits > 0u8 {
+        y += br_read_bits(mut br, linbits)?.to_i32()
+    }
+    if y > 0i32 {
+        if br_read_bit(mut br)? != 0u32 {
+            y = -y
+        }
+    }
+
+    (x, y)
+}
+
+/// Decode one `(v, w, x, y)` quad from `count1` Table A (`select == false`) or
+/// Table B (`select == true`), reading sign bits for each non-zero element.
+@inline
+@overflow(wrap)
+priv fn decode_huff_quad(mut br: BitReader, table_b: bool) -> (i32, i32, i32, i32) fails { Mp3Error } {
+    if br.bit_count < 16u8 {
+        br_refill(mut br)
+    }
+    let sym: u64 = 0u64
+    if table_b {
+        // ISO 11172-3 Table B: fixed 4-bit inverted codeword (~bits4 & 0xF).
+        if br.bit_count < 4u8 {
+            fail .UnexpectedEof
+        }
+        sym = ((br.bit_buf >> 60u8) ^ 0x0fu64) & 0x0fu64
+        br.bit_buf = br.bit_buf << 4u8
+        br.bit_count -= 4u8
+        br.bits_consumed += 4u64
+    } else {
+        // ISO 11172-3 Table A (max codeword length 6 bits -> always 1 LUT hit).
+        let uid: u64 = HUFF_UNIQUE_ID[32u64].to_u64()
+        let prefix: u64 = br.bit_buf >> 58u8
+        let lut: u16 = HUFF_ROOT6[uid * 64u64 + prefix]
+        let clen: u8 = (lut >> 8u8).to_u8()
+        if br.bit_count < clen {
+            fail .UnexpectedEof
+        }
+        br.bit_buf = br.bit_buf << clen
+        br.bit_count -= clen
+        br.bits_consumed += clen.to_u64()
+        sym = (lut & 0x0fu16).to_u64()
+    }
+
+    let v: i32 = ((sym >> 3u8) & 1u64).to_i32()
+    let w: i32 = ((sym >> 2u8) & 1u64).to_i32()
+    let x: i32 = ((sym >> 1u8) & 1u64).to_i32()
+    let y: i32 = (sym & 1u64).to_i32()
+
+    if v != 0i32 && br_read_bit(mut br)? != 0u32 { v = -1i32 }
+    if w != 0i32 && br_read_bit(mut br)? != 0u32 { w = -1i32 }
+    if x != 0i32 && br_read_bit(mut br)? != 0u32 { x = -1i32 }
+    if y != 0i32 && br_read_bit(mut br)? != 0u32 { y = -1i32 }
+
+    (v, w, x, y)
+}
+
+/// Decode all `big_values` pairs and `count1` quads for one granule-channel into
+/// `is_out[0..576]`, zeroing the remaining lines up to 576 and aligning `br` to
+/// `part2_3_end`. Returns the `count1` boundary (`zero_part` start index `<= 576`).
+priv fn read_huffman_granule(
+    mut br: BitReader,
+    sr_idx: u8,
+    block_type: BlockType,
+    big_values: u16,
+    region0_count: u8,
+    region1_count: u8,
+    table0: u8,
+    table1: u8,
+    table2: u8,
+    count1_table_b: bool,
+    part2_3_end: u64,
+    mut is_out: [i32],
+) -> u64 fails { Mp3Error } {
+    if br.bits_consumed >= part2_3_end {
+        let z: u64 = 0u64
+        while z < 576u64 {
+            is_out[z] = 0i32
+            z += 1u64
+        }
+        br_seek_bit(mut br, part2_3_end)?
+        return 0u64
+    }
+
+    let r1_start: u64 = 36u64
+    let r2_start: u64 = 576u64
+    if !(block_type is .Short | .Mixed) {
+        let idx1: u64 = region0_count.to_u64() + 1u64
+        let idx2: u64 = idx1 + region1_count.to_u64() + 1u64
+        let c1: u64 = if idx1 > 22u64 { 22u64 } else { idx1 }
+        let c2: u64 = if idx2 > 22u64 { 22u64 } else { idx2 }
+        r1_start = sfb_long_at(sr_idx, c1)
+        r2_start = sfb_long_at(sr_idx, c2)
+    }
+
+    let is_len: u64 = big_values.to_u64() * 2u64
+    if is_len > 576u64 {
+        fail .BigValuesOverflow
+    }
+
+    // 1. Decode big_values pairs across regions 0, 1, 2.
+    let pos: u64 = 0u64
+    while pos < is_len {
+        let tnum: u8 = if pos < r1_start {
+            table0
+        } else if pos < r2_start {
+            table1
+        } else {
+            table2
+        }
+        let pair: (i32, i32) = decode_huff_pair(mut br, tnum)?
+        is_out[pos] = pair.0
+        is_out[pos + 1u64] = pair.1
+        pos += 2u64
+    }
+
+    // 2. Decode count1 quads while bits remain within part2_3_end.
+    while pos <= 572u64 && br.bits_consumed < part2_3_end {
+        let quad: (i32, i32, i32, i32) = decode_huff_quad(mut br, count1_table_b)?
+        if br.bits_consumed > part2_3_end {
+            // Stuffed trailing bits caused last quad to overshoot part2_3_end: discard it.
+            break
+        }
+        is_out[pos] = quad.0
+        is_out[pos + 1u64] = quad.1
+        is_out[pos + 2u64] = quad.2
+        is_out[pos + 3u64] = quad.3
+        pos += 4u64
+    }
+
+    // 3. Zero remaining high-frequency spectral lines (rzero region).
+    let count1_end: u64 = pos
+    while pos < 576u64 {
+        is_out[pos] = 0i32
+        pos += 1u64
+    }
+
+    // 4. Align bit reader exactly to part2_3_end for the next channel/granule.
+    if br.bits_consumed != part2_3_end {
+        br_seek_bit(mut br, part2_3_end)?
+    }
+
+    count1_end
+}

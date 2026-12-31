@@ -1,0 +1,412 @@
+/// Comprehensive tests for MPEG-1/2/2.5 headers, CRC-16, ID3v2/ID3v1 tags,
+/// Xing/Info/LAME & VBRI VBR metadata, `Mp3FrameIter`, and `probe_mp3_stream`.
+namespace mp3_audio
+
+test "header_mpeg1_all_bitrates_and_sample_rates" {
+    let srs: [u32; 3] = [44100u32, 48000u32, 32000u32]
+    let brs: [u16; 14] = [
+        32u16, 40u16, 48u16, 56u16, 64u16, 80u16, 96u16,
+        112u16, 128u16, 160u16, 192u16, 224u16, 256u16, 320u16,
+    ]
+    let s: u64 = 0u64
+    while s < 3u64 {
+        let b: u64 = 0u64
+        while b < 14u64 {
+            let pad: bool = (b & 1u64) != 0u64
+            let raw: [u8; 4] = encode_layer3_header(
+                .V1, brs[b], srs[s], pad, false, false,
+                .Stereo, false, false, false, true, .None,
+            )?
+            let hdr: FrameHeader = FrameHeader.parse(raw)?
+            assert hdr.version is .V1
+            assert hdr.layer is .L3
+            assert hdr.bitrate_kbps == brs[b]
+            assert hdr.sample_rate_hz == srs[s]
+            assert hdr.padding == pad
+            assert hdr.samples_per_frame == 1152u16
+            assert hdr.side_info_bytes == 32u8
+            assert hdr.num_channels() == 2u8
+            assert hdr.num_granules() == 2u8
+            let expected_sz: u32 = (144u32 * brs[b].to_u32() * 1000u32) / srs[s] + (if pad { 1u32 } else { 0u32 })
+            assert hdr.frame_size_bytes == expected_sz
+            b += 1u64
+        }
+        s += 1u64
+    }
+    // Classic 128 kbps 44.1 kHz MPEG-1 Layer III frame size: 417 B (no pad) / 418 B (pad).
+    let h417: FrameHeader = FrameHeader.parse([0xffu8, 0xfbu8, 0x90u8, 0x00u8])?
+    assert h417.bitrate_kbps == 128u16
+    assert h417.sample_rate_hz == 44100u32
+    assert h417.frame_size_bytes == 417u32
+    let h418: FrameHeader = FrameHeader.parse([0xffu8, 0xfbu8, 0x92u8, 0x00u8])?
+    assert h418.frame_size_bytes == 418u32
+}
+
+test "header_mpeg2_and_mpeg25_all_rates_and_bitrates" {
+    let srs_v2: [u32; 3] = [22050u32, 24000u32, 16000u32]
+    let srs_v25: [u32; 3] = [11025u32, 12000u32, 8000u32]
+    let brs: [u16; 14] = [
+        8u16, 16u16, 24u16, 32u16, 40u16, 48u16, 56u16,
+        64u16, 80u16, 96u16, 112u16, 128u16, 144u16, 160u16,
+    ]
+    let s: u64 = 0u64
+    while s < 3u64 {
+        let b: u64 = 0u64
+        while b < 14u64 {
+            let raw2: [u8; 4] = encode_layer3_header(
+                .V2, brs[b], srs_v2[s], false, true, false,
+                .Mono, false, false, true, false, .FiftyFifteen,
+            )?
+            let h2: FrameHeader = FrameHeader.parse(raw2)?
+            assert h2.version is .V2
+            assert h2.bitrate_kbps == brs[b]
+            assert h2.sample_rate_hz == srs_v2[s]
+            assert h2.samples_per_frame == 576u16
+            assert h2.side_info_bytes == 9u8
+            assert h2.num_granules() == 1u8
+            assert h2.num_channels() == 1u8
+            assert h2.private_bit
+            assert h2.copyright
+            assert !h2.original
+            assert h2.emphasis is .FiftyFifteen
+            assert h2.sample_rate_index == (3u8 + s.to_u8())
+
+            let raw25: [u8; 4] = encode_layer3_header(
+                .V2_5, brs[b], srs_v25[s], true, false, false,
+                .JointStereo, true, false, false, true, .CcitJ17,
+            )?
+            let h25: FrameHeader = FrameHeader.parse(raw25)?
+            assert h25.version is .V2_5
+            assert h25.bitrate_kbps == brs[b]
+            assert h25.sample_rate_hz == srs_v25[s]
+            assert h25.samples_per_frame == 576u16
+            assert h25.side_info_bytes == 17u8
+            assert h25.is_ms_stereo()
+            assert !h25.is_intensity_stereo()
+            assert h25.emphasis is .CcitJ17
+            assert h25.sample_rate_index == (6u8 + s.to_u8())
+            b += 1u64
+        }
+        s += 1u64
+    }
+}
+
+test "header_layer1_layer2_and_decoder_layer_rejection" {
+    // MPEG-1 Layer I (layer bits = 11 -> 0xFF 0xFF), 128 kbps (idx 4), 44100 Hz (00), Stereo.
+    let l1: FrameHeader = FrameHeader.parse([0xffu8, 0xffu8, 0x40u8, 0x00u8])?
+    assert l1.version is .V1
+    assert l1.layer is .L1
+    assert l1.bitrate_kbps == 128u16
+    assert l1.samples_per_frame == 384u16
+    assert l1.frame_size_bytes == ((12u32 * 128_000u32) / 44100u32) * 4u32
+
+    // MPEG-1 Layer II (layer bits = 10 -> 0xFF 0xFD), 192 kbps (idx 10), 48000 Hz (01), Stereo.
+    let l2: FrameHeader = FrameHeader.parse([0xffu8, 0xfdu8, 0xa4u8, 0x00u8])?
+    assert l2.layer is .L2
+    assert l2.bitrate_kbps == 192u16
+    assert l2.sample_rate_hz == 48000u32
+    assert l2.samples_per_frame == 1152u16
+    assert l2.frame_size_bytes == 576u32
+
+    // Layer III decoder rejects Layer II frame cleanly with UnsupportedLayer.
+    let dec: Mp3Decoder = Mp3Decoder.new()
+    let fake_l2: Vec<u8> = Vec.filled(576u64, move 0u8)
+    fake_l2[0u64] = 0xffu8
+    fake_l2[1u64] = 0xfdu8
+    fake_l2[2u64] = 0xa4u8
+    fake_l2[3u64] = 0x00u8
+    let pcm: [f32; 2304] = [0.0f32; 2304]
+    let r: Result<DecodedFrame, Mp3Error> = try dec.decode_frame_into(fake_l2.view_of(), mut pcm)
+    assert r is .Err(.UnsupportedLayer)
+}
+
+test "header_rejects_invalid_sync_reserved_fields_and_free_bitrate" {
+    assert (try FrameHeader.parse([0xffu8, 0xfbu8, 0x90u8])) is .Err(.UnexpectedEof)
+    assert (try FrameHeader.parse([0x00u8, 0xfbu8, 0x90u8, 0x00u8])) is .Err(.NoSyncFound)
+    assert (try FrameHeader.parse([0xffu8, 0xdfu8, 0x90u8, 0x00u8])) is .Err(.NoSyncFound)
+    // Reserved MPEG version (bits 4..3 == 01 -> 0xEB)
+    assert (try FrameHeader.parse([0xffu8, 0xebu8, 0x90u8, 0x00u8])) is .Err(.InvalidHeader)
+    // Reserved Layer (bits 2..1 == 00 -> 0xF9)
+    assert (try FrameHeader.parse([0xffu8, 0xf9u8, 0x90u8, 0x00u8])) is .Err(.InvalidHeader)
+    // Free bitrate (0000)
+    assert (try FrameHeader.parse([0xffu8, 0xfbu8, 0x00u8, 0x00u8])) is .Err(.UnsupportedFreeBitrate)
+    // Forbidden bitrate (1111)
+    assert (try FrameHeader.parse([0xffu8, 0xfbu8, 0xf0u8, 0x00u8])) is .Err(.InvalidHeader)
+    // Reserved sample rate (11)
+    assert (try FrameHeader.parse([0xffu8, 0xfbu8, 0x9cu8, 0x00u8])) is .Err(.InvalidHeader)
+    // Reserved emphasis (10)
+    assert (try FrameHeader.parse([0xffu8, 0xfbu8, 0x90u8, 0x02u8])) is .Err(.InvalidHeader)
+}
+
+test "header_channel_modes_and_mode_extensions" {
+    // Stereo (00), JointStereo (01) with all 4 mode_ext combos, DualChannel (10), Mono (11)
+    let st: FrameHeader = FrameHeader.parse([0xffu8, 0xfbu8, 0x90u8, 0x00u8])?
+    assert st.channel_mode is .Stereo
+    assert !st.is_ms_stereo()
+    assert !st.is_intensity_stereo()
+
+    let js_none: FrameHeader = FrameHeader.parse([0xffu8, 0xfbu8, 0x90u8, 0x40u8])?
+    assert js_none.channel_mode is .JointStereo
+    assert !js_none.is_ms_stereo() && !js_none.is_intensity_stereo()
+
+    let js_is: FrameHeader = FrameHeader.parse([0xffu8, 0xfbu8, 0x90u8, 0x50u8])?
+    assert !js_is.is_ms_stereo() && js_is.is_intensity_stereo()
+
+    let js_ms: FrameHeader = FrameHeader.parse([0xffu8, 0xfbu8, 0x90u8, 0x60u8])?
+    assert js_ms.is_ms_stereo() && !js_ms.is_intensity_stereo()
+
+    let js_both: FrameHeader = FrameHeader.parse([0xffu8, 0xfbu8, 0x90u8, 0x70u8])?
+    assert js_both.is_ms_stereo() && js_both.is_intensity_stereo()
+
+    let dual: FrameHeader = FrameHeader.parse([0xffu8, 0xfbu8, 0x90u8, 0x80u8])?
+    assert dual.channel_mode is .DualChannel
+    assert dual.num_channels() == 2u8
+
+    let mono: FrameHeader = FrameHeader.parse([0xffu8, 0xfbu8, 0x90u8, 0xc0u8])?
+    assert mono.channel_mode is .Mono
+    assert mono.num_channels() == 1u8
+    assert mono.side_info_bytes == 17u8
+}
+
+test "id3v2_skip_stacked_footer_and_id3v1_tail" {
+    let payload1: Vec<u8> = Vec.filled(200u64, move 0x41u8)
+    let tag1: Vec<u8> = build_id3v2_tag(3u8, 0u8, 0u8, payload1.view_of())
+    assert tag1.len() == 210u64
+
+    // Second stacked ID3v2.4 tag with footer flag 0x10 (+10B footer)
+    let payload2: Vec<u8> = Vec.filled(50u64, move 0x42u8)
+    let tag2: Vec<u8> = build_id3v2_tag(4u8, 0u8, 0x10u8, payload2.view_of())
+    assert tag2.len() == 70u64
+
+    let h1: Id3v2Header = parse_id3v2_header(tag1.view_of()) ?? Id3v2Header {
+        version_major: 0u8, version_minor: 0u8, flags: 0u8, payload_size: 0u64, total_size: 0u64,
+    }
+    assert h1.version_major == 3u8
+    assert h1.payload_size == 200u64
+    assert h1.total_size == 210u64
+
+    let h2: Id3v2Header = parse_id3v2_header(tag2.view_of()) ?? Id3v2Header {
+        version_major: 0u8, version_minor: 0u8, flags: 0u8, payload_size: 0u64, total_size: 0u64,
+    }
+    assert h2.version_major == 4u8
+    assert h2.total_size == 70u64
+
+    // Combine tag1 + tag2 + audio payload + ID3v1 tail
+    let stream: Vec<u8> = []
+    stream.push_bytes(tag1.view_of())
+    stream.push_bytes(tag2.view_of())
+    let dummy_audio: Vec<u8> = Vec.filled(417u64, move 0x00u8)
+    stream.push_bytes(dummy_audio.view_of())
+    let id3v1: Vec<u8> = build_id3v1_tag([0x54u8, 0x65u8, 0x73u8, 0x74u8], [0x42u8, 0x6cu8])
+    stream.push_bytes(id3v1.view_of())
+
+    assert skip_id3v2(stream.view_of()) == 280u64
+    assert has_id3v1_tail(stream.view_of())
+    let range: (u64, u64) = audio_byte_range(stream.view_of())
+    assert range.0 == 280u64
+    assert range.1 == 280u64 + 417u64
+
+    // Non-synchsafe byte (MSB set) is rejected by parse_id3v2_header.
+    let bad_tag: [u8; 10] = [0x49u8, 0x44u8, 0x33u8, 3u8, 0u8, 0u8, 0u8, 0u8, 0x80u8, 0u8]
+    assert parse_id3v2_header(bad_tag).is_none()
+}
+
+test "vbr_xing_lame_info_and_vbri_headers" {
+    let xing: Vec<u8> = build_xing_frame(
+        128u16, 44100u32, .Stereo, false,
+        1234u32, 512000u32, 78u32, 576u16, 1344u16,
+    )?
+    let xhdr: FrameHeader = FrameHeader.parse(xing.view_of())?
+    let .Some(xvbr) = parse_vbr_header(xing.view_of(), xhdr) else {
+        assert false
+        return ()
+    }
+    assert xvbr.kind is .Xing
+    assert xvbr.frames == .Some(1234u32)
+    assert xvbr.bytes == .Some(512000u32)
+    assert xvbr.quality == .Some(78u32)
+    assert xvbr.has_toc
+    assert xvbr.toc_entries == 100u16
+    assert read_xing_toc_entry(xing.view_of(), xvbr, 0u64) == .Some(0u8)
+    assert read_xing_toc_entry(xing.view_of(), xvbr, 99u64) == .Some(255u8)
+    assert read_xing_toc_entry(xing.view_of(), xvbr, 100u64).is_none()
+    assert xvbr.has_lame
+    assert xvbr.encoder_delay == 576u16
+    assert xvbr.encoder_padding == 1344u16
+
+    // Info tag (CBR LAME) on Mono frame
+    let info_f: Vec<u8> = build_xing_frame(
+        192u16, 44100u32, .Mono, true,
+        500u32, 313500u32, 95u32, 576u16, 1152u16,
+    )?
+    let ihdr: FrameHeader = FrameHeader.parse(info_f.view_of())?
+    let .Some(ivbr) = parse_vbr_header(info_f.view_of(), ihdr) else {
+        assert false
+        return ()
+    }
+    assert ivbr.kind is .Info
+    assert ivbr.frames == .Some(500u32)
+    assert ivbr.encoder_delay == 576u16
+    assert ivbr.encoder_padding == 1152u16
+
+    // VBRI header
+    let vbri: Vec<u8> = build_vbri_frame(128u16, 44100u32, 888u32, 360000u32, 80u16, 1200u16, 50u16, 2u16)?
+    let vhdr: FrameHeader = FrameHeader.parse(vbri.view_of())?
+    let .Some(vvbr) = parse_vbr_header(vbri.view_of(), vhdr) else {
+        assert false
+        return ()
+    }
+    assert vvbr.kind is .Vbri
+    assert vvbr.frames == .Some(888u32)
+    assert vvbr.bytes == .Some(360000u32)
+    assert vvbr.quality == .Some(80u32)
+    assert vvbr.vbri_version == 1u16
+    assert vvbr.vbri_delay == 1200u16
+    assert vvbr.toc_entries == 50u16
+    assert vvbr.vbri_scale == 2u16
+}
+
+test "crc16_valid_and_single_bit_corruption" {
+    let gs0: SynthGranuleSpec = SynthGranuleSpec.silent(150u8)
+    let gs1: SynthGranuleSpec = SynthGranuleSpec.silent(155u8)
+    let gs2: SynthGranuleSpec = SynthGranuleSpec.silent(160u8)
+    let gs3: SynthGranuleSpec = SynthGranuleSpec.silent(165u8)
+    let spec: SynthFrameSpec = SynthFrameSpec {
+        version: .V1,
+        bitrate_kbps: 128u16,
+        sample_rate_hz: 44100u32,
+        padding: false,
+        private_bit: false,
+        has_crc: true,
+        channel_mode: .Stereo,
+        ms_stereo: false,
+        intensity_stereo: false,
+        copyright: false,
+        original: true,
+        emphasis: .None,
+        main_data_begin: 0u16,
+        scfsi0: 0u8,
+        scfsi1: 0u8,
+        granules: [move gs0, move gs1, move gs2, move gs3],
+    }
+    let frame: Vec<u8> = build_mp3_frame(spec)?
+    let hdr: FrameHeader = FrameHeader.parse(frame.view_of())?
+    assert hdr.has_crc
+    verify_frame_crc(frame.view_of(), hdr)?
+
+    // Flip 1 bit in CRC stored byte -> CrcMismatch
+    let bad_crc: Vec<u8> = frame.clone()
+    bad_crc[4u64] = bad_crc[4u64] ^ 0x01u8
+    assert (try verify_frame_crc(bad_crc.view_of(), hdr)) is .Err(.CrcMismatch { .. })
+
+    // Flip 1 bit in side info byte 10 -> CrcMismatch
+    let bad_si: Vec<u8> = frame.clone()
+    bad_si[10u64] = bad_si[10u64] ^ 0x80u8
+    assert (try verify_frame_crc(bad_si.view_of(), hdr)) is .Err(.CrcMismatch { .. })
+
+    // Flip 1 bit in unprotected main_data area -> CRC still valid per ISO 11172-3
+    let ok_md: Vec<u8> = frame.clone()
+    ok_md[100u64] = ok_md[100u64] ^ 0x55u8
+    verify_frame_crc(ok_md.view_of(), hdr)?
+}
+
+test "frame_iter_resync_over_junk_and_false_syncs" {
+    let gs0: SynthGranuleSpec = SynthGranuleSpec.silent(140u8)
+    let gs1: SynthGranuleSpec = SynthGranuleSpec.silent(140u8)
+    let f1: Vec<u8> = build_mp3_frame(SynthFrameSpec {
+        version: .V1, bitrate_kbps: 128u16, sample_rate_hz: 44100u32,
+        padding: false, private_bit: false, has_crc: false,
+        channel_mode: .Mono, ms_stereo: false, intensity_stereo: false,
+        copyright: false, original: true, emphasis: .None,
+        main_data_begin: 0u16, scfsi0: 0u8, scfsi1: 0u8,
+        granules: [move gs0, move gs1],
+    })?
+
+    let stream: Vec<u8> = []
+    // Leading junk + false sync (0xFF 0xFB 0xF0 0x00 -> invalid bitrate 15)
+    stream.push_bytes([0x12u8, 0x34u8, 0xffu8, 0xfbu8, 0xf0u8, 0x00u8, 0x99u8])
+    stream.push_bytes(f1.view_of())
+    // Inter-frame garbage
+    stream.push_bytes([0x00u8, 0xffu8, 0x00u8, 0xaau8])
+    stream.push_bytes(f1.view_of())
+    // Truncated trailing frame (only 10 bytes of a 417-byte frame)
+    stream.push_bytes(f1.view_of()[0u64..10u64])
+
+    let it: Mp3FrameIter = Mp3FrameIter.new_raw(stream.view_of())
+    let .Some(s0) = it.next() else {
+        assert false
+        return ()
+    }
+    assert s0.offset == 7u64
+    assert s0.bytes.len() == 417u64
+    let .Some(s1) = it.next() else {
+        assert false
+        return ()
+    }
+    assert s1.offset == 7u64 + 417u64 + 4u64
+    assert s1.bytes.len() == 417u64
+    assert it.next().is_none()
+}
+
+priv fn make_silent_stereo_frame(br: u16) -> Vec<u8> fails { Mp3Error } {
+    build_mp3_frame(SynthFrameSpec {
+        version: .V1, bitrate_kbps: br, sample_rate_hz: 44100u32,
+        padding: false, private_bit: false, has_crc: false,
+        channel_mode: .Stereo, ms_stereo: false, intensity_stereo: false,
+        copyright: false, original: true, emphasis: .None,
+        main_data_begin: 0u16, scfsi0: 0u8, scfsi1: 0u8,
+        granules: [
+            move SynthGranuleSpec.silent(150u8),
+            move SynthGranuleSpec.silent(150u8),
+            move SynthGranuleSpec.silent(150u8),
+            move SynthGranuleSpec.silent(150u8),
+        ],
+    })?
+}
+
+test "probe_mp3_stream_cbr_and_vbr_with_tags" {
+    let id3: Vec<u8> = build_id3v2_tag(3u8, 0u8, 0u8, [0x54u8, 0x49u8, 0x54u8, 0x32u8, 0u8, 0u8])
+    let xing: Vec<u8> = build_xing_frame(128u16, 44100u32, .Stereo, false, 3u32, 1800u32, 90u32, 576u16, 1024u16)?
+
+    // VBR stream: ID3v2 + Xing + 3 frames (128, 192, 256 kbps) + ID3v1
+    let vbr_stream: Vec<u8> = []
+    vbr_stream.push_bytes(id3.view_of())
+    vbr_stream.push_bytes(xing.view_of())
+    vbr_stream.push_bytes(make_silent_stereo_frame(128u16)?.view_of())
+    vbr_stream.push_bytes(make_silent_stereo_frame(192u16)?.view_of())
+    vbr_stream.push_bytes(make_silent_stereo_frame(256u16)?.view_of())
+    vbr_stream.push_bytes(build_id3v1_tag([0x41u8], [0x42u8]).view_of())
+
+    let info: Mp3StreamInfo = probe_mp3_stream(vbr_stream.view_of())?
+    assert info.version is .V1
+    assert info.layer is .L3
+    assert info.channel_mode is .Stereo
+    assert info.sample_rate_hz == 44100u32
+    assert info.frame_count == 3u64
+    assert info.total_samples == 3u64 * 1152u64
+    assert info.duration_ms == (3u64 * 1152u64 * 1000u64) / 44100u64
+    assert info.min_bitrate_kbps == 128u16
+    assert info.max_bitrate_kbps == 256u16
+    assert info.is_vbr
+    assert info.has_id3v2
+    assert info.id3v2_bytes == 16u64
+    assert info.has_id3v1
+    assert info.vbr_header.is_some()
+
+    // Pure CBR stream (no tags, 4 x 192 kbps)
+    let cbr_stream: Vec<u8> = []
+    let f192: Vec<u8> = make_silent_stereo_frame(192u16)?
+    let k: u64 = 0u64
+    while k < 4u64 {
+        cbr_stream.push_bytes(f192.view_of())
+        k += 1u64
+    }
+    let cinfo: Mp3StreamInfo = probe_mp3_stream(cbr_stream.view_of())?
+    assert cinfo.frame_count == 4u64
+    assert !cinfo.is_vbr
+    assert !cinfo.has_id3v2
+    assert !cinfo.has_id3v1
+    assert cinfo.min_bitrate_kbps == 192u16
+    assert cinfo.max_bitrate_kbps == 192u16
+    assert cinfo.avg_bitrate_kbps >= 191u32 && cinfo.avg_bitrate_kbps <= 193u32
+}

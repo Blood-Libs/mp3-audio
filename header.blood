@@ -1,0 +1,703 @@
+/// MPEG-1/2/2.5 frame sync, header decoding, CRC-16 verification, ID3v2 skip,
+/// ID3v1 tail detection, Xing/Info/LAME & VBRI VBR header parsing, zero-allocation
+/// frame iterator (`Mp3FrameIter`), and stream probing (`probe_mp3_stream`).
+namespace mp3_audio
+
+/// MPEG audio standard version encoded in header bits 19..20.
+@derive(Copy, Eq, Show)
+pub enum MpegVersion {
+    V1,
+    V2,
+    V2_5,
+}
+
+/// MPEG audio layer encoded in header bits 17..18.
+@derive(Copy, Eq, Show)
+pub enum MpegLayer {
+    L1,
+    L2,
+    L3,
+}
+
+/// Channel mode encoded in header bits 6..7.
+@derive(Copy, Eq, Show)
+pub enum ChannelMode {
+    Stereo,
+    JointStereo,
+    DualChannel,
+    Mono,
+}
+
+/// De-emphasis hint encoded in header bits 0..1.
+@derive(Copy, Eq, Show)
+pub enum Emphasis {
+    None,
+    FiftyFifteen,
+    CcitJ17,
+}
+
+/// Joint-stereo mode extension flags (Layer III).
+@derive(Copy, Eq, Show)
+pub struct ModeExtension {
+    pub intensity_stereo: bool
+    pub ms_stereo: bool
+}
+
+/// Decoded 4-byte MPEG audio frame header and derived framing geometry.
+@derive(Copy, Eq, Show)
+pub struct FrameHeader {
+    pub version: MpegVersion
+    pub layer: MpegLayer
+    pub has_crc: bool
+    pub bitrate_kbps: u16
+    pub sample_rate_hz: u32
+    pub padding: bool
+    pub private_bit: bool
+    pub channel_mode: ChannelMode
+    pub mode_extension: ModeExtension
+    pub copyright: bool
+    pub original: bool
+    pub emphasis: Emphasis
+    pub frame_size_bytes: u32
+    pub samples_per_frame: u16
+    pub side_info_bytes: u8
+    pub sample_rate_index: u8
+}
+
+/// Parse a 4-byte MPEG-1/2/2.5 audio frame header at `bytes[0..4]`.
+pub fn FrameHeader.parse(bytes: [u8]) -> FrameHeader fails { Mp3Error } {
+    if bytes.len() < 4u64 {
+        fail .UnexpectedEof
+    }
+    let b0: u8 = bytes[0u64]
+    let b1: u8 = bytes[1u64]
+    let b2: u8 = bytes[2u64]
+    let b3: u8 = bytes[3u64]
+
+    // 11-bit frame sync word: 0xFFE (b0 == 0xFF and top 3 bits of b1 == 0b111).
+    if b0 != 0xffu8 || (b1 & 0xe0u8) != 0xe0u8 {
+        fail .NoSyncFound
+    }
+
+    let ver_bits: u8 = (b1 >> 3u8) & 0x03u8
+    let version: MpegVersion = match ver_bits {
+        0u8 => .V2_5,
+        2u8 => .V2,
+        3u8 => .V1,
+        _ => fail .InvalidHeader,
+    }
+
+    let layer_bits: u8 = (b1 >> 1u8) & 0x03u8
+    let layer: MpegLayer = match layer_bits {
+        1u8 => .L3,
+        2u8 => .L2,
+        3u8 => .L1,
+        _ => fail .InvalidHeader,
+    }
+
+    // Protection bit: 0 means CRC-16 follows header, 1 means unprotected.
+    let has_crc: bool = (b1 & 0x01u8) == 0u8
+
+    let br_idx: u64 = ((b2 >> 4u8) & 0x0fu8).to_u64()
+    if br_idx == 0u64 {
+        fail .UnsupportedFreeBitrate
+    }
+    if br_idx == 15u64 {
+        fail .InvalidHeader
+    }
+
+    let is_v1: bool = version is .V1
+    let bitrate_kbps: u16 = match layer {
+        .L1 => if is_v1 { BITRATE_V1_L1[br_idx] } else { BITRATE_V2_L1[br_idx] },
+        .L2 => if is_v1 { BITRATE_V1_L2[br_idx] } else { BITRATE_V2_L23[br_idx] },
+        .L3 => if is_v1 { BITRATE_V1_L3[br_idx] } else { BITRATE_V2_L23[br_idx] },
+    }
+    if bitrate_kbps == 0u16 {
+        fail .InvalidHeader
+    }
+
+    let sr_bits: u8 = (b2 >> 2u8) & 0x03u8
+    if sr_bits == 3u8 {
+        fail .InvalidHeader
+    }
+    let ver_group: u8 = match version {
+        .V1 => 0u8,
+        .V2 => 3u8,
+        .V2_5 => 6u8,
+    }
+    let sample_rate_index: u8 = ver_group + sr_bits
+    let sample_rate_hz: u32 = SAMPLE_RATES[sample_rate_index.to_u64()]
+
+    let padding: bool = (b2 & 0x02u8) != 0u8
+    let private_bit: bool = (b2 & 0x01u8) != 0u8
+
+    let mode_bits: u8 = (b3 >> 6u8) & 0x03u8
+    let channel_mode: ChannelMode = match mode_bits {
+        0u8 => .Stereo,
+        1u8 => .JointStereo,
+        2u8 => .DualChannel,
+        _ => .Mono,
+    }
+
+    let mode_ext_bits: u8 = (b3 >> 4u8) & 0x03u8
+    let mode_extension: ModeExtension = if channel_mode is .JointStereo {
+        ModeExtension {
+            intensity_stereo: (mode_ext_bits & 0x01u8) != 0u8,
+            ms_stereo: (mode_ext_bits & 0x02u8) != 0u8,
+        }
+    } else {
+        ModeExtension { intensity_stereo: false, ms_stereo: false }
+    }
+
+    let copyright: bool = (b3 & 0x08u8) != 0u8
+    let original: bool = (b3 & 0x04u8) != 0u8
+    let emp_bits: u8 = b3 & 0x03u8
+    let emphasis: Emphasis = match emp_bits {
+        0u8 => .None,
+        1u8 => .FiftyFifteen,
+        3u8 => .CcitJ17,
+        _ => fail .InvalidHeader,
+    }
+
+    let pad_u32: u32 = if padding { 1u32 } else { 0u32 }
+    let bitrate_bps: u32 = bitrate_kbps.to_u32() * 1000u32
+
+    let samples_per_frame: u16 = match layer {
+        .L1 => 384u16,
+        .L2 => 1152u16,
+        .L3 => if is_v1 { 1152u16 } else { 576u16 },
+    }
+
+    let frame_size_bytes: u32 = match layer {
+        .L1 => ((12u32 * bitrate_bps) / sample_rate_hz + pad_u32) * 4u32,
+        .L2 => (144u32 * bitrate_bps) / sample_rate_hz + pad_u32,
+        .L3 => {
+            let coef: u32 = if is_v1 { 144u32 } else { 72u32 }
+            (coef * bitrate_bps) / sample_rate_hz + pad_u32
+        }
+    }
+
+    let side_info_bytes: u8 = match layer {
+        .L3 => {
+            if is_v1 {
+                if channel_mode is .Mono { 17u8 } else { 32u8 }
+            } else {
+                if channel_mode is .Mono { 9u8 } else { 17u8 }
+            }
+        }
+        _ => 0u8,
+    }
+
+    let min_bytes: u32 = 4u32 + (if has_crc { 2u32 } else { 0u32 }) + side_info_bytes.to_u32()
+    if frame_size_bytes < min_bytes {
+        fail .InvalidHeader
+    }
+
+    FrameHeader {
+        version,
+        layer,
+        has_crc,
+        bitrate_kbps,
+        sample_rate_hz,
+        padding,
+        private_bit,
+        channel_mode,
+        mode_extension,
+        copyright,
+        original,
+        emphasis,
+        frame_size_bytes,
+        samples_per_frame,
+        side_info_bytes,
+        sample_rate_index,
+    }
+}
+
+/// Number of output audio channels (`1` for `Mono`, `2` otherwise).
+@inline(always)
+pub fn FrameHeader.num_channels(h: FrameHeader) -> u8 {
+    if h.channel_mode is .Mono { 1u8 } else { 2u8 }
+}
+
+/// Number of granules per Layer III frame (`2` for MPEG-1, `1` for MPEG-2/2.5).
+@inline(always)
+pub fn FrameHeader.num_granules(h: FrameHeader) -> u8 {
+    if h.version is .V1 { 2u8 } else { 1u8 }
+}
+
+/// Byte offset where Layer III side information starts inside the frame (`4` or `6`).
+@inline(always)
+pub fn FrameHeader.side_info_offset(h: FrameHeader) -> u64 {
+    if h.has_crc { 6u64 } else { 4u64 }
+}
+
+/// Number of main-data bytes carried in this Layer III frame.
+@inline(always)
+pub fn FrameHeader.main_data_bytes(h: FrameHeader) -> u32 {
+    let overhead: u32 = 4u32 + (if h.has_crc { 2u32 } else { 0u32 }) + h.side_info_bytes.to_u32()
+    if h.frame_size_bytes >= overhead { h.frame_size_bytes - overhead } else { 0u32 }
+}
+
+/// Returns `true` when joint-stereo Mid-Side coding is enabled.
+@inline(always)
+pub fn FrameHeader.is_ms_stereo(h: FrameHeader) -> bool {
+    (h.channel_mode is .JointStereo) && h.mode_extension.ms_stereo
+}
+
+/// Returns `true` when joint-stereo Intensity Stereo coding is enabled.
+@inline(always)
+pub fn FrameHeader.is_intensity_stereo(h: FrameHeader) -> bool {
+    (h.channel_mode is .JointStereo) && h.mode_extension.intensity_stereo
+}
+
+/// Verify ISO/IEC 11172-3 CRC-16 (`0x8005` MSB-first) on a protected Layer III frame.
+/// Unprotected frames (`!header.has_crc`) succeed immediately.
+pub fn verify_frame_crc(frame: [u8], header: FrameHeader) -> () fails { Mp3Error } {
+    if !header.has_crc {
+        return ()
+    }
+    let si_len: u64 = header.side_info_bytes.to_u64()
+    let needed: u64 = 6u64 + si_len
+    if frame.len() < needed {
+        fail .UnexpectedEof
+    }
+    let expected: u16 = load_u16_be(frame, 4u64)
+    let actual: u16 = crc16_mpeg(frame[2u64..4u64], frame[6u64..needed])
+    if actual != expected {
+        fail .CrcMismatch { expected, actual }
+    }
+    ()
+}
+
+// ---------------------------------------------------------------------------
+// ID3v2 Skip & ID3v1 Tail Detection
+// ---------------------------------------------------------------------------
+
+/// Parsed 10-byte ID3v2 tag header.
+@derive(Copy, Eq, Show)
+pub struct Id3v2Header {
+    pub version_major: u8
+    pub version_minor: u8
+    pub flags: u8
+    pub payload_size: u64
+    pub total_size: u64
+}
+
+/// Parse an ID3v2 header at the start of `data` (10 bytes + synchsafe 28-bit size + optional footer).
+pub fn parse_id3v2_header(data: [u8]) -> Option<Id3v2Header> {
+    if data.len() < 10u64 {
+        return .None
+    }
+    // "ID3" = 0x49, 0x44, 0x33
+    if data[0u64] != 0x49u8 || data[1u64] != 0x44u8 || data[2u64] != 0x33u8 {
+        return .None
+    }
+    let major: u8 = data[3u64]
+    let minor: u8 = data[4u64]
+    let flags: u8 = data[5u64]
+    if major == 0xffu8 || minor == 0xffu8 {
+        return .None
+    }
+    let s0: u8 = data[6u64]
+    let s1: u8 = data[7u64]
+    let s2: u8 = data[8u64]
+    let s3: u8 = data[9u64]
+    // Synchsafe bytes must each have MSB == 0.
+    if ((s0 | s1 | s2 | s3) & 0x80u8) != 0u8 {
+        return .None
+    }
+    let payload_size: u64 = (s0.to_u64() << 21u8)
+        | (s1.to_u64() << 14u8)
+        | (s2.to_u64() << 7u8)
+        | s3.to_u64()
+    let footer: u64 = if (flags & 0x10u8) != 0u8 { 10u64 } else { 0u64 }
+    let total_size: u64 = 10u64 + payload_size + footer
+    .Some(Id3v2Header {
+        version_major: major,
+        version_minor: minor,
+        flags,
+        payload_size,
+        total_size,
+    })
+}
+
+/// Skip zero or more leading ID3v2 tags and return the byte offset where audio begins.
+/// Always clamped to `data.len()`.
+pub fn skip_id3v2(data: [u8]) -> u64 {
+    let pos: u64 = 0u64
+    let n: u64 = data.len()
+    while pos + 10u64 <= n {
+        let .Some(h) = parse_id3v2_header(data[pos..n]) else { break }
+        if h.total_size >= n - pos {
+            return n
+        }
+        pos += h.total_size
+    }
+    pos
+}
+
+/// Returns `true` if `data` ends with a 128-byte ID3v1 `"TAG"` trailer.
+pub fn has_id3v1_tail(data: [u8]) -> bool {
+    let n: u64 = data.len()
+    if n < 128u64 {
+        return false
+    }
+    let base: u64 = n - 128u64
+    // "TAG" = 0x54, 0x41, 0x47
+    data[base] == 0x54u8 && data[base + 1u64] == 0x41u8 && data[base + 2u64] == 0x47u8
+}
+
+/// Return `(start, end)` byte bounds of the MPEG audio payload after skipping ID3v2
+/// and excluding any trailing 128-byte ID3v1 tag.
+pub fn audio_byte_range(data: [u8]) -> (u64, u64) {
+    let start: u64 = skip_id3v2(data)
+    let end: u64 = if has_id3v1_tail(data) { data.len() - 128u64 } else { data.len() }
+    if start > end { (end, end) } else { (start, end) }
+}
+
+// ---------------------------------------------------------------------------
+// Xing / Info / LAME & VBRI VBR Metadata Headers
+// ---------------------------------------------------------------------------
+
+/// Kind of VBR/CBR metadata header embedded inside the first Layer III frame.
+@derive(Copy, Eq, Show)
+pub enum VbrTagKind {
+    Xing,
+    Info,
+    Vbri,
+}
+
+/// Parsed Xing / Info (+ LAME encoder delay/padding) or Fraunhofer VBRI header.
+@derive(Copy, Eq, Show)
+pub struct VbrHeader {
+    pub kind: VbrTagKind
+    pub frames: Option<u32>
+    pub bytes: Option<u32>
+    pub quality: Option<u32>
+    pub has_toc: bool
+    pub toc_offset: u32
+    pub toc_entries: u16
+    pub has_lame: bool
+    pub encoder_delay: u16
+    pub encoder_padding: u16
+    pub vbri_version: u16
+    pub vbri_delay: u16
+    pub vbri_scale: u16
+}
+
+priv fn match_fourcc(buf: [u8], pos: u64, b0: u8, b1: u8, b2: u8, b3: u8) -> bool {
+    pos + 4u64 <= buf.len()
+        && buf[pos] == b0
+        && buf[pos + 1u64] == b1
+        && buf[pos + 2u64] == b2
+        && buf[pos + 3u64] == b3
+}
+
+/// Inspect a Layer III frame for an embedded `Xing`, `Info` (CBR LAME), or `VBRI` header.
+pub fn parse_vbr_header(frame: [u8], header: FrameHeader) -> Option<VbrHeader> {
+    if !(header.layer is .L3) {
+        return .None
+    }
+    let n: u64 = frame.len()
+    let xing_off: u64 = header.side_info_offset() + header.side_info_bytes.to_u64()
+
+    // Check Xing / Info at standard Layer III side-info boundary.
+    let is_xing: bool = match_fourcc(frame, xing_off, 0x58u8, 0x69u8, 0x6eu8, 0x67u8)
+    let is_info: bool = !is_xing && match_fourcc(frame, xing_off, 0x49u8, 0x6eu8, 0x66u8, 0x6fu8)
+    if is_xing || is_info {
+        if xing_off + 8u64 > n {
+            return .None
+        }
+        let flags: u32 = load_u32_be(frame, xing_off + 4u64)
+        let pos: u64 = xing_off + 8u64
+
+        let frames: Option<u32> = if (flags & 0x01u32) != 0u32 {
+            if pos + 4u64 > n { return .None }
+            let v: u32 = load_u32_be(frame, pos)
+            pos += 4u64
+            .Some(v)
+        } else {
+            .None
+        }
+
+        let bytes: Option<u32> = if (flags & 0x02u32) != 0u32 {
+            if pos + 4u64 > n { return .None }
+            let v: u32 = load_u32_be(frame, pos)
+            pos += 4u64
+            .Some(v)
+        } else {
+            .None
+        }
+
+        let has_toc: bool = (flags & 0x04u32) != 0u32
+        let toc_offset: u32 = 0u32
+        let toc_entries: u16 = 0u16
+        if has_toc {
+            if pos + 100u64 > n { return .None }
+            toc_offset = pos.to_u32()
+            toc_entries = 100u16
+            pos += 100u64
+        }
+
+        let quality: Option<u32> = if (flags & 0x08u32) != 0u32 {
+            if pos + 4u64 > n { return .None }
+            let v: u32 = load_u32_be(frame, pos)
+            pos += 4u64
+            .Some(v)
+        } else {
+            .None
+        }
+
+        // Optional LAME/Lavc/Lavf/GOGO extension header with 12-bit delay & 12-bit padding.
+        let has_lame: bool = false
+        let encoder_delay: u16 = 0u16
+        let encoder_padding: u16 = 0u16
+        if pos + 24u64 <= n {
+            let is_lame_sig: bool = match_fourcc(frame, pos, 0x4cu8, 0x41u8, 0x4du8, 0x45u8)
+                || match_fourcc(frame, pos, 0x4cu8, 0x61u8, 0x76u8, 0x63u8)
+                || match_fourcc(frame, pos, 0x4cu8, 0x61u8, 0x76u8, 0x66u8)
+                || match_fourcc(frame, pos, 0x47u8, 0x4fu8, 0x47u8, 0x4fu8)
+            if is_lame_sig {
+                has_lame = true
+                let d0: u16 = frame[pos + 21u64].to_u16()
+                let d1: u16 = frame[pos + 22u64].to_u16()
+                let d2: u16 = frame[pos + 23u64].to_u16()
+                encoder_delay = (d0 << 4u8) | (d1 >> 4u8)
+                encoder_padding = ((d1 & 0x0fu16) << 8u8) | d2
+            }
+        }
+
+        return .Some(VbrHeader {
+            kind: if is_xing { .Xing } else { .Info },
+            frames,
+            bytes,
+            quality,
+            has_toc,
+            toc_offset,
+            toc_entries,
+            has_lame,
+            encoder_delay,
+            encoder_padding,
+            vbri_version: 0u16,
+            vbri_delay: 0u16,
+            vbri_scale: 0u16,
+        })
+    }
+
+    // Check Fraunhofer VBRI at fixed offset 36 (32 bytes after 4-byte frame header).
+    let vbri_off: u64 = 36u64
+    if match_fourcc(frame, vbri_off, 0x56u8, 0x42u8, 0x52u8, 0x49u8) && vbri_off + 26u64 <= n {
+        let vbri_version: u16 = load_u16_be(frame, vbri_off + 4u64)
+        let vbri_delay: u16 = load_u16_be(frame, vbri_off + 6u64)
+        let vbri_qual: u16 = load_u16_be(frame, vbri_off + 8u64)
+        let vbri_bytes: u32 = load_u32_be(frame, vbri_off + 10u64)
+        let vbri_frames: u32 = load_u32_be(frame, vbri_off + 14u64)
+        let toc_entries: u16 = load_u16_be(frame, vbri_off + 18u64)
+        let vbri_scale: u16 = load_u16_be(frame, vbri_off + 20u64)
+        let has_toc: bool = toc_entries > 0u16 && vbri_off + 26u64 < n
+        return .Some(VbrHeader {
+            kind: .Vbri,
+            frames: .Some(vbri_frames),
+            bytes: .Some(vbri_bytes),
+            quality: .Some(vbri_qual.to_u32()),
+            has_toc,
+            toc_offset: (vbri_off + 26u64).to_u32(),
+            toc_entries,
+            has_lame: false,
+            encoder_delay: 0u16,
+            encoder_padding: 0u16,
+            vbri_version,
+            vbri_delay,
+            vbri_scale,
+        })
+    }
+
+    .None
+}
+
+/// Read the `index`-th byte (`0..100`) of a Xing/Info 100-byte seek TOC directly from `frame`.
+pub fn read_xing_toc_entry(frame: [u8], vbr: VbrHeader, index: u64) -> Option<u8> {
+    if !vbr.has_toc || (vbr.kind is .Vbri) || index >= 100u64 {
+        return .None
+    }
+    let off: u64 = vbr.toc_offset.to_u64() + index
+    if off >= frame.len() {
+        return .None
+    }
+    .Some(frame[off])
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Frame Iterator & Stream Probing
+// ---------------------------------------------------------------------------
+
+/// One synchronized MPEG frame slice yielded by `Mp3FrameIter`.
+@derive(Copy)
+pub struct Mp3FrameSlice {
+    pub offset: u64
+    pub header: FrameHeader
+    pub bytes: [u8]
+}
+
+/// Zero-allocation `@derive(Copy)` iterator over synchronized MPEG frames in `[u8]`.
+@derive(Copy)
+pub struct Mp3FrameIter {
+    priv data: [u8]
+    priv pos: u64
+    priv end: u64
+}
+
+/// Create a frame iterator that automatically skips leading ID3v2 tags and ignores a trailing ID3v1 tag.
+pub fn Mp3FrameIter.new(data: [u8]) -> Mp3FrameIter {
+    let bounds: (u64, u64) = audio_byte_range(data)
+    Mp3FrameIter { data, pos: bounds.0, end: bounds.1 }
+}
+
+/// Create a frame iterator starting at byte `0` through `data.len()` without ID3 skipping.
+pub fn Mp3FrameIter.new_raw(data: [u8]) -> Mp3FrameIter {
+    Mp3FrameIter { data, pos: 0u64, end: data.len() }
+}
+
+/// Current scan offset inside the underlying byte slice.
+pub fn Mp3FrameIter.position(it: Mp3FrameIter) -> u64 {
+    it.pos
+}
+
+/// Remaining unscanned bytes before the audio end boundary.
+pub fn Mp3FrameIter.remaining(it: Mp3FrameIter) -> u64 {
+    if it.end >= it.pos { it.end - it.pos } else { 0u64 }
+}
+
+/// Advance to and return the next valid MPEG frame slice, resynchronizing past junk bytes.
+pub fn Mp3FrameIter.next(mut it: Mp3FrameIter) -> Option<Mp3FrameSlice> {
+    let p: u64 = it.pos
+    let end: u64 = it.end
+    while p + 4u64 <= end {
+        if it.data[p] == 0xffu8 && (it.data[p + 1u64] & 0xe0u8) == 0xe0u8 {
+            let parsed: Result<FrameHeader, Mp3Error> = try FrameHeader.parse(it.data[p..end])
+            if parsed is .Ok(hdr) {
+                let fsz: u64 = hdr.frame_size_bytes.to_u64()
+                if fsz >= 4u64 && p + fsz <= end {
+                    it.pos = p + fsz
+                    return .Some(Mp3FrameSlice {
+                        offset: p,
+                        header: hdr,
+                        bytes: it.data[p..p + fsz],
+                    })
+                }
+            }
+        }
+        p += 1u64
+    }
+    it.pos = end
+    .None
+}
+
+/// Stream-level summary computed by `probe_mp3_stream` with zero heap allocations.
+@derive(Eq, Show)
+pub struct Mp3StreamInfo {
+    pub version: MpegVersion
+    pub layer: MpegLayer
+    pub channel_mode: ChannelMode
+    pub sample_rate_hz: u32
+    pub frame_count: u64
+    pub total_samples: u64
+    pub duration_ms: u64
+    pub avg_bitrate_kbps: u32
+    pub min_bitrate_kbps: u16
+    pub max_bitrate_kbps: u16
+    pub is_vbr: bool
+    pub has_id3v2: bool
+    pub id3v2_bytes: u64
+    pub has_id3v1: bool
+    pub vbr_header: Option<VbrHeader>
+}
+
+/// Probe an entire MP3 stream in memory with zero heap allocations:
+/// detects ID3v2/ID3v1 tags, Xing/Info/LAME/VBRI metadata, exact frame count,
+/// total sample count, duration in milliseconds, CBR vs VBR, and average bitrate.
+pub fn probe_mp3_stream(data: [u8]) -> Mp3StreamInfo fails { Mp3Error } {
+    let id3v2_bytes: u64 = skip_id3v2(data)
+    let has_id3v2: bool = id3v2_bytes > 0u64
+    let has_id3v1: bool = has_id3v1_tail(data)
+
+    let it: Mp3FrameIter = Mp3FrameIter.new(data)
+    let .Some(first) = it.next() else {
+        fail .NoSyncFound
+    }
+
+    let first_hdr: FrameHeader = first.header
+    let vbr_opt: Option<VbrHeader> = parse_vbr_header(first.bytes, first_hdr)
+    let first_is_vbr_meta: bool = vbr_opt.is_some()
+
+    let frame_count: u64 = 0u64
+    let total_samples: u64 = 0u64
+    let total_audio_bytes: u64 = 0u64
+    let min_br: u16 = 65535u16
+    let max_br: u16 = 0u16
+
+    if !first_is_vbr_meta {
+        frame_count = 1u64
+        total_samples = first_hdr.samples_per_frame.to_u64()
+        total_audio_bytes = first_hdr.frame_size_bytes.to_u64()
+        min_br = first_hdr.bitrate_kbps
+        max_br = first_hdr.bitrate_kbps
+    }
+
+    loop {
+        let .Some(frame) = it.next() else { break }
+        frame_count += 1u64
+        total_samples += frame.header.samples_per_frame.to_u64()
+        total_audio_bytes += frame.header.frame_size_bytes.to_u64()
+        let br: u16 = frame.header.bitrate_kbps
+        if br < min_br { min_br = br }
+        if br > max_br { max_br = br }
+    }
+
+    // If only a VBR metadata frame exists without following audio frames, use its declared frame count.
+    if frame_count == 0u64 {
+        if vbr_opt is .Some(vbr) {
+            if vbr.frames is .Some(vf) {
+                frame_count = vf.to_u64()
+                total_samples = frame_count * first_hdr.samples_per_frame.to_u64()
+            }
+            if vbr.bytes is .Some(vb) {
+                total_audio_bytes = vb.to_u64()
+            }
+        }
+        min_br = first_hdr.bitrate_kbps
+        max_br = first_hdr.bitrate_kbps
+    }
+
+    let sr: u64 = first_hdr.sample_rate_hz.to_u64()
+    let duration_ms: u64 = if sr > 0u64 { (total_samples * 1000u64) / sr } else { 0u64 }
+    let avg_bitrate_kbps: u32 = if total_samples > 0u64 && total_audio_bytes > 0u64 {
+        ((total_audio_bytes * 8u64 * sr) / (total_samples * 1000u64)).to_u32()
+    } else {
+        first_hdr.bitrate_kbps.to_u32()
+    }
+
+    let vbr_tag_says_vbr: bool = match vbr_opt {
+        .Some(vbr) => vbr.kind is .Xing | .Vbri,
+        .None => false,
+    }
+    let is_vbr: bool = vbr_tag_says_vbr || (min_br != max_br && min_br <= max_br)
+
+    Mp3StreamInfo {
+        version: first_hdr.version,
+        layer: first_hdr.layer,
+        channel_mode: first_hdr.channel_mode,
+        sample_rate_hz: first_hdr.sample_rate_hz,
+        frame_count,
+        total_samples,
+        duration_ms,
+        avg_bitrate_kbps,
+        min_bitrate_kbps: if min_br == 65535u16 { first_hdr.bitrate_kbps } else { min_br },
+        max_bitrate_kbps: if max_br == 0u16 { first_hdr.bitrate_kbps } else { max_br },
+        is_vbr,
+        has_id3v2,
+        id3v2_bytes,
+        has_id3v1,
+        vbr_header: vbr_opt,
+    }
+}

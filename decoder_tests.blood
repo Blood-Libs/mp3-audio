@@ -1,0 +1,693 @@
+/// Comprehensive decoder unit tests covering all 34 ISO Huffman tables, LUT
+/// requantization, Lee 32-pt fast DCT-II vs direct ISO cosine matrix, IMDCT-36/12
+/// & short-block overlap-add, M/S & Intensity Stereo, `scfsi`, bit reservoir,
+/// MPEG-1/2/2.5 streams, CRC enforcement, and error handling.
+namespace mp3_audio
+
+priv fn abs_f32(x: f32) -> f32 {
+    if x < 0.0f32 { -x } else { x }
+}
+
+priv fn abs_f64(x: f64) -> f64 {
+    if x < 0.0f64 { -x } else { x }
+}
+
+priv fn make_tone_granule(gain: u8, amp_lo: i32, amp_hi: i32, table0: u8, table1: u8) -> SynthGranuleSpec {
+    let g: SynthGranuleSpec = SynthGranuleSpec.silent(gain)
+    g.big_values = 20u16
+    g.count1_quads = 4u16
+    g.table0 = table0
+    g.table1 = table1
+    g.table2 = 1u8
+    g.region0_count = 3u8
+    g.region1_count = 4u8
+    g.lines[0u64] = amp_lo
+    g.lines[1u64] = -amp_lo / 2i32
+    g.lines[2u64] = amp_lo / 2i32
+    g.lines[3u64] = -amp_hi
+    g.lines[4u64] = amp_hi
+    g.lines[5u64] = -amp_hi / 2i32
+    g.lines[18u64] = amp_hi
+    g.lines[19u64] = -amp_hi
+    g.lines[40u64] = 1i32
+    g.lines[41u64] = -1i32
+    g.lines[42u64] = 0i32
+    g.lines[43u64] = 1i32
+    g
+}
+
+test "huffman_all_34_iso_tables_roundtrip" {
+    // Test every non-empty big_values table (1..3, 5..13, 15..31) with max values, negatives, and linbits.
+    let t: u8 = 0u8
+    while t < 32u8 {
+        let uid: u8 = HUFF_UNIQUE_ID[t.to_u64()]
+        if uid == 255u8 {
+            // Empty tables 0, 4, 14 decode to (0, 0) without consuming bits.
+            let br0: BitReader = br_new([0xffu8])
+            let p0: (i32, i32) = decode_huff_pair(mut br0, t)?
+            assert p0.0 == 0i32 && p0.1 == 0i32
+            assert br0.bits_consumed == 0u64
+            t += 1u8
+            continue
+        }
+        let linbits: u8 = HUFF_LINBITS[t.to_u64()]
+        let max_base: i32 = if t == 1u8 {
+            1i32
+        } else if t <= 3u8 {
+            2i32
+        } else if t <= 6u8 {
+            3i32
+        } else if t <= 9u8 {
+            5i32
+        } else if t <= 12u8 {
+            7i32
+        } else {
+            15i32
+        }
+        let big_x: i32 = if linbits > 0u8 { 15i32 + ((1u32 << linbits) - 1u32).to_i32() } else { max_base }
+        let big_y: i32 = if linbits > 0u8 { -(15i32 + ((1u32 << (linbits - 1u8))).to_i32()) } else { -max_base }
+
+        let bw: BitWriter = bw_new()
+        encode_huff_pair(mut bw, t, 0i32, 0i32)?
+        encode_huff_pair(mut bw, t, 1i32, -1i32)?
+        encode_huff_pair(mut bw, t, -max_base, max_base)?
+        encode_huff_pair(mut bw, t, big_x, big_y)?
+        let encoded: Vec<u8> = bw_finish(mut bw)
+
+        let br: BitReader = br_new(encoded.view_of())
+        let r0: (i32, i32) = decode_huff_pair(mut br, t)?
+        let r1: (i32, i32) = decode_huff_pair(mut br, t)?
+        let r2: (i32, i32) = decode_huff_pair(mut br, t)?
+        let r3: (i32, i32) = decode_huff_pair(mut br, t)?
+        assert r0.0 == 0i32 && r0.1 == 0i32
+        assert r1.0 == 1i32 && r1.1 == -1i32
+        assert r2.0 == -max_base && r2.1 == max_base
+        assert r3.0 == big_x && r3.1 == big_y
+        t += 1u8
+    }
+
+    // Test all 16 quad patterns on both count1 Table A (false) and Table B (true).
+    let mode: u64 = 0u64
+    while mode < 2u64 {
+        let table_b: bool = mode == 1u64
+        let bw: BitWriter = bw_new()
+        let sym: u32 = 0u32
+        while sym < 16u32 {
+            let v: i32 = if ((sym >> 3u8) & 1u32) != 0u32 { if (sym & 1u32) != 0u32 { -1i32 } else { 1i32 } } else { 0i32 }
+            let w: i32 = if ((sym >> 2u8) & 1u32) != 0u32 { -1i32 } else { 0i32 }
+            let x: i32 = if ((sym >> 1u8) & 1u32) != 0u32 { 1i32 } else { 0i32 }
+            let y: i32 = if (sym & 1u32) != 0u32 { -1i32 } else { 0i32 }
+            encode_huff_quad(mut bw, table_b, v, w, x, y)?
+            sym += 1u32
+        }
+        let encoded: Vec<u8> = bw_finish(mut bw)
+        let br: BitReader = br_new(encoded.view_of())
+        sym = 0u32
+        while sym < 16u32 {
+            let ev: i32 = if ((sym >> 3u8) & 1u32) != 0u32 { if (sym & 1u32) != 0u32 { -1i32 } else { 1i32 } } else { 0i32 }
+            let ew: i32 = if ((sym >> 2u8) & 1u32) != 0u32 { -1i32 } else { 0i32 }
+            let ex: i32 = if ((sym >> 1u8) & 1u32) != 0u32 { 1i32 } else { 0i32 }
+            let ey: i32 = if (sym & 1u32) != 0u32 { -1i32 } else { 0i32 }
+            let q: (i32, i32, i32, i32) = decode_huff_quad(mut br, table_b)?
+            assert q.0 == ev && q.1 == ew && q.2 == ex && q.3 == ey
+            sym += 1u32
+        }
+        mode += 1u64
+    }
+}
+
+test "requantize_exp2_quarter_and_pow43_accuracy" {
+    let k: i32 = -260i32
+    while k <= 80i32 {
+        let got: f64 = exp2_quarter(k)
+        let exact: f64 = std.f64.exp2(0.25f64 * k.to_f64())
+        let rel: f64 = if exact != 0.0f64 { abs_f64(got - exact) / exact } else { abs_f64(got) }
+        assert rel < 1.0e-12f64
+        k += 1i32
+    }
+
+    // Check POW43_LUT across 0..1024 and fallback for large linbits values up to 8206.
+    let checks: [i32; 6] = [0i32, 1i32, 15i32, 255i32, 1023i32, 8206i32]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let v: i32 = checks[i]
+        let pos_r: f32 = requant_line(v, 1.0f64)
+        let neg_r: f32 = requant_line(-v, 1.0f64)
+        let expected: f32 = if v == 0i32 { 0.0f32 } else { std.f64.pow(v.to_f64(), 4.0f64 / 3.0f64).to_f32() }
+        let tol: f32 = if expected > 1.0f32 { expected * 1.0e-6f32 } else { 1.0e-6f32 }
+        assert abs_f32(pos_r - expected) <= tol
+        assert abs_f32(neg_r + expected) <= tol
+        i += 1u64
+    }
+}
+
+test "polyphase_lee_dct32_matches_iso_64x32_matrix" {
+    // Build a deterministic 576-sample subband array with non-zero energy across all 32 subbands.
+    let samples: [f32; 576] = [0.0f32; 576]
+    let sb: u64 = 0u64
+    while sb < 32u64 {
+        samples[sb * 18u64] = ((sb.to_i32() - 16i32).to_f32()) * 0.045f32
+        sb += 1u64
+    }
+
+    let v_ring: [f32; 1024] = [0.0f32; 1024]
+    polyphase_dct32_into(samples, 0u64, mut v_ring, 0u64)
+
+    // Compare all 64 outputs against direct ISO 11172-3 cos((16+i)*(2j+1)*pi/64).
+    let max_err: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let sum: f64 = 0.0f64
+        let j: u64 = 0u64
+        while j < 32u64 {
+            let angle: f64 = ((16u64 + i).to_f64() * (2u64 * j + 1u64).to_f64() * std.f64.PI) / 64.0f64
+            sum += samples[j * 18u64].to_f64() * std.f64.cos(angle)
+            j += 1u64
+        }
+        let err: f32 = abs_f32(v_ring[i] - sum.to_f32())
+        if err > max_err {
+            max_err = err
+        }
+        i += 1u64
+    }
+    assert max_err < 1.0e-6f32
+}
+
+test "hybrid_imdct12_short_block_overlap_add_is_iso_exact" {
+    // Feed non-zero lines across all 3 short windows (w=0,1,2) of subband 0
+    // and verify overlap samples 12..18 receive the SUM (+=) of window 0 and window 1.
+    let samples: [f32; 576] = [0.0f32; 576]
+    samples[0u64] = 1.0f32  // w=0, m=0
+    samples[1u64] = 0.75f32 // w=1, m=0
+    samples[2u64] = -0.5f32 // w=2, m=0
+    let overlap: [f32; 576] = [0.0f32; 576]
+
+    hybrid_synthesis(.Short, mut overlap, mut samples)
+
+    // Compute exact ISO 12-point overlap-add reference for subband 0.
+    let ref_out: [f32; 36] = [0.0f32; 36]
+    let xw: [f32; 3] = [1.0f32, 0.75f32, -0.5f32]
+    let w: u64 = 0u64
+    while w < 3u64 {
+        let p: u64 = 0u64
+        while p < 12u64 {
+            let c: f64 = std.f64.cos((std.f64.PI / 24.0f64) * (2u64 * p + 7u64).to_f64())
+            let win: f64 = std.f64.sin((std.f64.PI / 12.0f64) * (p.to_f64() + 0.5f64))
+            ref_out[6u64 * w + p + 6u64] += (xw[w].to_f64() * c * win).to_f32()
+            p += 1u64
+        }
+        w += 1u64
+    }
+
+    let i: u64 = 0u64
+    while i < 18u64 {
+        assert abs_f32(samples[i] - ref_out[i]) < 1.0e-5f32
+        assert abs_f32(overlap[i] - ref_out[i + 18u64]) < 1.0e-5f32
+        i += 1u64
+    }
+    // Verify overlap region sample 14 is strictly non-zero and sums w=0 and w=1.
+    assert abs_f32(samples[14u64]) > 0.1f32
+}
+
+test "decode_mono_mpeg1_nonzero_tone_and_planar_mirror" {
+    let g0: SynthGranuleSpec = make_tone_granule(188u8, 6i32, 3i32, 10u8, 5u8)
+    let g1: SynthGranuleSpec = make_tone_granule(188u8, -5i32, 2i32, 10u8, 5u8)
+    let frame: Vec<u8> = build_mp3_frame(SynthFrameSpec {
+        version: .V1, bitrate_kbps: 192u16, sample_rate_hz: 44100u32,
+        padding: false, private_bit: false, has_crc: false,
+        channel_mode: .Mono, ms_stereo: false, intensity_stereo: false,
+        copyright: false, original: true, emphasis: .None,
+        main_data_begin: 0u16, scfsi0: 0u8, scfsi1: 0u8,
+        granules: [move g0, move g1],
+    })?
+
+    let dec1: Mp3Decoder = Mp3Decoder.new()
+    let pcm: [f32; 1152] = [0.0f32; 1152]
+    // Decode 2 consecutive frames so polyphase filterbank reaches full energy.
+    let info0: DecodedFrame = dec1.decode_frame_into(frame.view_of(), mut pcm)?
+    assert info0.sample_rate_hz == 44100u32
+    assert info0.channels == 1u8
+    assert info0.samples_per_channel == 1152u16
+    assert info0.pcm_len == 1152u64
+    let info1: DecodedFrame = dec1.decode_frame_into(frame.view_of(), mut pcm)?
+    assert info1.pcm_len == 1152u64
+
+    let energy: f32 = 0.0f32
+    let peak: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < 1152u64 {
+        let s: f32 = pcm[i]
+        assert s.is_finite()
+        let a: f32 = abs_f32(s)
+        if a > peak { peak = a }
+        energy += s * s
+        i += 1u64
+    }
+    assert energy > 1.0e-3f32
+    assert peak < 2.0f32
+
+    // Planar decode matches interleaved mono and mirrors right channel.
+    let dec2: Mp3Decoder = Mp3Decoder.new()
+    let left: [f32; 1152] = [0.0f32; 1152]
+    let right: [f32; 1152] = [0.0f32; 1152]
+    let _ = dec2.decode_frame_planar_into(frame.view_of(), mut left, mut right)?
+    let _ = dec2.decode_frame_planar_into(frame.view_of(), mut left, mut right)?
+    i = 0u64
+    while i < 1152u64 {
+        assert left[i].to_bits() == pcm[i].to_bits()
+        assert right[i].to_bits() == pcm[i].to_bits()
+        i += 1u64
+    }
+}
+
+test "decode_ms_joint_stereo_matrixing" {
+    // Mid-only signal (ch0 != 0, ch1 == 0) in JointStereo(M/S) must decode to L == R != 0.
+    let gm: SynthGranuleSpec = make_tone_granule(185u8, 5i32, 2i32, 7u8, 5u8)
+    let gs: SynthGranuleSpec = SynthGranuleSpec.silent(185u8)
+    let frame_mid: Vec<u8> = build_mp3_frame(SynthFrameSpec {
+        version: .V1, bitrate_kbps: 192u16, sample_rate_hz: 44100u32,
+        padding: false, private_bit: false, has_crc: false,
+        channel_mode: .JointStereo, ms_stereo: true, intensity_stereo: false,
+        copyright: false, original: true, emphasis: .None,
+        main_data_begin: 0u16, scfsi0: 0u8, scfsi1: 0u8,
+        granules: [move gm.clone(), move gs.clone(), move gm, move gs],
+    })?
+
+    let dec: Mp3Decoder = Mp3Decoder.new()
+    let pcm: [f32; 2304] = [0.0f32; 2304]
+    let info: DecodedFrame = dec.decode_frame_into(frame_mid.view_of(), mut pcm)?
+    assert info.channels == 2u8
+    assert info.pcm_len == 2304u64
+    let sum_abs: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < 1152u64 {
+        let l: f32 = pcm[2u64 * i]
+        let r: f32 = pcm[2u64 * i + 1u64]
+        assert abs_f32(l - r) < 1.0e-6f32
+        sum_abs += abs_f32(l)
+        i += 1u64
+    }
+    assert sum_abs > 1.0f32
+
+    // Side-only signal (ch0 == 0, ch1 != 0) in JointStereo(M/S) must decode to L == -R != 0.
+    let gzero: SynthGranuleSpec = SynthGranuleSpec.silent(185u8)
+    let gside: SynthGranuleSpec = make_tone_granule(185u8, 5i32, 2i32, 7u8, 5u8)
+    let frame_side: Vec<u8> = build_mp3_frame(SynthFrameSpec {
+        version: .V1, bitrate_kbps: 192u16, sample_rate_hz: 44100u32,
+        padding: false, private_bit: false, has_crc: false,
+        channel_mode: .JointStereo, ms_stereo: true, intensity_stereo: false,
+        copyright: false, original: true, emphasis: .None,
+        main_data_begin: 0u16, scfsi0: 0u8, scfsi1: 0u8,
+        granules: [move gzero.clone(), move gside.clone(), move gzero, move gside],
+    })?
+    dec.reset()
+    let _ = dec.decode_frame_into(frame_side.view_of(), mut pcm)?
+    let side_sum: f32 = 0.0f32
+    i = 0u64
+    while i < 1152u64 {
+        let l: f32 = pcm[2u64 * i]
+        let r: f32 = pcm[2u64 * i + 1u64]
+        assert abs_f32(l + r) < 1.0e-6f32
+        side_sum += abs_f32(l)
+        i += 1u64
+    }
+    assert side_sum > 1.0f32
+}
+
+test "decode_intensity_stereo_mpeg1_and_mpeg2" {
+    // MPEG-1 Intensity Stereo: ch0 has spectral energy, ch1 has count1 == 0 and scalefac_l = 3 (ratio 0.5 / 0.5).
+    let g0: SynthGranuleSpec = make_tone_granule(185u8, 6i32, 3i32, 10u8, 5u8)
+    let g1: SynthGranuleSpec = SynthGranuleSpec.silent(185u8)
+    g1.scalefac_compress = 7u16 // slen1 = 1, slen2 = 3 -> let's use sfc=13 (slen1=3, slen2=3) so value 3 fits!
+    g1.scalefac_compress = 13u16
+    let b: u64 = 0u64
+    while b < 21u64 {
+        g1.scalefac_l[b] = 3u8 // IS pos 3 => ratio_l = 0.5, ratio_r = 0.5
+        b += 1u64
+    }
+    let frame: Vec<u8> = build_mp3_frame(SynthFrameSpec {
+        version: .V1, bitrate_kbps: 192u16, sample_rate_hz: 44100u32,
+        padding: false, private_bit: false, has_crc: false,
+        channel_mode: .JointStereo, ms_stereo: false, intensity_stereo: true,
+        copyright: false, original: true, emphasis: .None,
+        main_data_begin: 0u16, scfsi0: 0u8, scfsi1: 0u8,
+        granules: [move g0.clone(), move g1.clone(), move g0, move g1],
+    })?
+
+    let dec: Mp3Decoder = Mp3Decoder.new()
+    let pcm: [f32; 2304] = [0.0f32; 2304]
+    let _ = dec.decode_frame_into(frame.view_of(), mut pcm)?
+    let energy_l: f32 = 0.0f32
+    let energy_r: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < 1152u64 {
+        assert abs_f32(pcm[2u64 * i] - pcm[2u64 * i + 1u64]) < 1.0e-5f32
+        energy_l += abs_f32(pcm[2u64 * i])
+        energy_r += abs_f32(pcm[2u64 * i + 1u64])
+        i += 1u64
+    }
+    assert energy_l > 0.5f32 && energy_r > 0.5f32
+
+    // MPEG-2 Intensity Stereo (22.05 kHz, single granule): ch1 is_pos = 2 (even => L=1.0, R=2^(-1/4))
+    let m2_0: SynthGranuleSpec = make_tone_granule(186u8, 5i32, 2i32, 7u8, 5u8)
+    let m2_1: SynthGranuleSpec = SynthGranuleSpec.silent(186u8)
+    m2_1.scalefac_compress = 150u16
+    let b2: u64 = 0u64
+    while b2 < 21u64 {
+        m2_1.scalefac_l[b2] = 2u8
+        b2 += 1u64
+    }
+    let f_m2_is: Vec<u8> = build_mp3_frame(SynthFrameSpec {
+        version: .V2, bitrate_kbps: 64u16, sample_rate_hz: 22050u32,
+        padding: false, private_bit: false, has_crc: false,
+        channel_mode: .JointStereo, ms_stereo: false, intensity_stereo: true,
+        copyright: false, original: true, emphasis: .None,
+        main_data_begin: 0u16, scfsi0: 0u8, scfsi1: 0u8,
+        granules: [move m2_0, move m2_1],
+    })?
+    dec.reset()
+    let pcm_m2: [f32; 1152] = [0.0f32; 1152]
+    let info_m2: DecodedFrame = dec.decode_frame_into(f_m2_is.view_of(), mut pcm_m2)?
+    assert info_m2.pcm_len == 1152u64
+    let sum_l2: f32 = 0.0f32
+    let sum_r2: f32 = 0.0f32
+    let j: u64 = 0u64
+    while j < 576u64 {
+        sum_l2 += abs_f32(pcm_m2[2u64 * j])
+        sum_r2 += abs_f32(pcm_m2[2u64 * j + 1u64])
+        j += 1u64
+    }
+    assert sum_l2 > 0.5f32 && sum_r2 > 0.4f32 && sum_l2 > sum_r2
+}
+
+test "decode_scfsi_granule0_to_granule1_reuse" {
+    let g0: SynthGranuleSpec = make_tone_granule(190u8, 6i32, 3i32, 10u8, 5u8)
+    g0.scalefac_compress = 9u16 // slen1 = 2, slen2 = 2
+    let i: u64 = 0u64
+    while i < 21u64 {
+        g0.scalefac_l[i] = 2u8
+        i += 1u64
+    }
+    let g1: SynthGranuleSpec = g0.clone()
+
+    // Frame A: scfsi = 0 (explicit scalefactors in both granules)
+    let f_explicit: Vec<u8> = build_mp3_frame(SynthFrameSpec {
+        version: .V1, bitrate_kbps: 192u16, sample_rate_hz: 44100u32,
+        padding: false, private_bit: false, has_crc: false,
+        channel_mode: .Mono, ms_stereo: false, intensity_stereo: false,
+        copyright: false, original: true, emphasis: .None,
+        main_data_begin: 0u16, scfsi0: 0u8, scfsi1: 0u8,
+        granules: [move g0.clone(), move g1.clone()],
+    })?
+
+    // Frame B: scfsi = 0b1111 (granule 1 reuses all 4 band groups from granule 0)
+    let f_scfsi: Vec<u8> = build_mp3_frame(SynthFrameSpec {
+        version: .V1, bitrate_kbps: 192u16, sample_rate_hz: 44100u32,
+        padding: false, private_bit: false, has_crc: false,
+        channel_mode: .Mono, ms_stereo: false, intensity_stereo: false,
+        copyright: false, original: true, emphasis: .None,
+        main_data_begin: 0u16, scfsi0: 0x0fu8, scfsi1: 0u8,
+        granules: [move g0, move g1],
+    })?
+
+    let d1: Mp3Decoder = Mp3Decoder.new()
+    let d2: Mp3Decoder = Mp3Decoder.new()
+    let p1: [f32; 1152] = [0.0f32; 1152]
+    let p2: [f32; 1152] = [0.0f32; 1152]
+    let _ = d1.decode_frame_into(f_explicit.view_of(), mut p1)?
+    let _ = d2.decode_frame_into(f_scfsi.view_of(), mut p2)?
+    let k: u64 = 0u64
+    while k < 1152u64 {
+        assert p1[k].to_bits() == p2[k].to_bits()
+        k += 1u64
+    }
+}
+
+priv fn make_block_type_frame(bt: BlockType) -> Vec<u8> fails { Mp3Error } {
+    let g0: SynthGranuleSpec = make_tone_granule(188u8, 4i32, 2i32, 7u8, 5u8)
+    g0.block_type = bt
+    g0.subblock_gain0 = 0u8
+    g0.subblock_gain1 = 1u8
+    g0.subblock_gain2 = 0u8
+    g0.scalefac_compress = 5u16 // slen1 = 1, slen2 = 1
+    let g1: SynthGranuleSpec = g0.clone()
+    build_mp3_frame(SynthFrameSpec {
+        version: .V1, bitrate_kbps: 192u16, sample_rate_hz: 44100u32,
+        padding: false, private_bit: false, has_crc: false,
+        channel_mode: .Mono, ms_stereo: false, intensity_stereo: false,
+        copyright: false, original: true, emphasis: .None,
+        main_data_begin: 0u16, scfsi0: 0u8, scfsi1: 0u8,
+        granules: [move g0, move g1],
+    })?
+}
+
+test "decode_all_block_types_long_start_short_stop_mixed" {
+    let dec: Mp3Decoder = Mp3Decoder.new()
+    let pcm: [f32; 1152] = [0.0f32; 1152]
+    let blocks: [BlockType; 5] = [.Long, .Start, .Short, .Stop, .Mixed]
+    let b: u64 = 0u64
+    while b < 5u64 {
+        let frame: Vec<u8> = make_block_type_frame(blocks[b])?
+        let info: DecodedFrame = dec.decode_frame_into(frame.view_of(), mut pcm)?
+        assert info.pcm_len == 1152u64
+        let energy: f32 = 0.0f32
+        let i: u64 = 0u64
+        while i < 1152u64 {
+            assert pcm[i].is_finite()
+            energy += pcm[i] * pcm[i]
+            i += 1u64
+        }
+        assert energy > 1.0e-4f32
+        b += 1u64
+    }
+}
+
+test "decode_bit_reservoir_spanning_frames_exact_parity" {
+    let f0_spec: SynthFrameSpec = SynthFrameSpec {
+        version: .V1, bitrate_kbps: 128u16, sample_rate_hz: 44100u32,
+        padding: false, private_bit: false, has_crc: false,
+        channel_mode: .Mono, ms_stereo: false, intensity_stereo: false,
+        copyright: false, original: true, emphasis: .None,
+        main_data_begin: 0u16, scfsi0: 0u8, scfsi1: 0u8,
+        granules: [
+            move make_tone_granule(184u8, 4i32, 2i32, 7u8, 5u8),
+            move make_tone_granule(184u8, -3i32, 1i32, 7u8, 5u8),
+        ],
+    }
+    let f1_spec: SynthFrameSpec = SynthFrameSpec {
+        version: .V1, bitrate_kbps: 128u16, sample_rate_hz: 44100u32,
+        padding: false, private_bit: false, has_crc: false,
+        channel_mode: .Mono, ms_stereo: false, intensity_stereo: false,
+        copyright: false, original: true, emphasis: .None,
+        main_data_begin: 0u16, scfsi0: 0u8, scfsi1: 0u8,
+        granules: [
+            move make_tone_granule(190u8, 6i32, -4i32, 10u8, 7u8),
+            move make_tone_granule(186u8, -5i32, 3i32, 10u8, 7u8),
+        ],
+    }
+
+    // Stream A: standalone frames (main_data_begin == 0)
+    let standalone0: Vec<u8> = build_mp3_frame(f0_spec)?
+    let standalone1: Vec<u8> = build_mp3_frame(f1_spec)?
+    // Stream B: frame 1 borrows 48 bytes from frame 0's bit reservoir!
+    let res_pair: Vec<u8> = build_reservoir_pair(f0_spec, f1_spec, 48u16)?
+    assert res_pair.len() == standalone0.len() + standalone1.len()
+
+    let d_a: Mp3Decoder = Mp3Decoder.new()
+    let d_b: Mp3Decoder = Mp3Decoder.new()
+    let pa: [f32; 1152] = [0.0f32; 1152]
+    let pb: [f32; 1152] = [0.0f32; 1152]
+
+    let _ = d_a.decode_frame_into(standalone0.view_of(), mut pa)?
+    let _ = d_a.decode_frame_into(standalone1.view_of(), mut pa)?
+
+    let it: Mp3FrameIter = Mp3FrameIter.new_raw(res_pair.view_of())
+    let .Some(s0) = it.next() else {
+        assert false
+        return ()
+    }
+    let .Some(s1) = it.next() else {
+        assert false
+        return ()
+    }
+    let _ = d_b.decode_frame_into(s0.bytes, mut pb)?
+    let _ = d_b.decode_frame_into(s1.bytes, mut pb)?
+
+    let i: u64 = 0u64
+    while i < 1152u64 {
+        assert pa[i].to_bits() == pb[i].to_bits()
+        i += 1u64
+    }
+}
+
+test "decode_mpeg2_and_mpeg25_single_granule_streams" {
+    // MPEG-2 22.05 kHz Stereo with 9-bit scalefac_compress across range 0 (<400) and range 2 (>=500)
+    let g_l: SynthGranuleSpec = make_tone_granule(186u8, 5i32, 2i32, 7u8, 5u8)
+    g_l.scalefac_compress = 120u16
+    g_l.scalefac_l[0u64] = 1u8
+    let g_r: SynthGranuleSpec = make_tone_granule(186u8, -4i32, 3i32, 7u8, 5u8)
+    g_r.scalefac_compress = 505u16 // >= 500 enables preflag in MPEG-2!
+
+    let f_v2: Vec<u8> = build_mp3_frame(SynthFrameSpec {
+        version: .V2, bitrate_kbps: 64u16, sample_rate_hz: 22050u32,
+        padding: false, private_bit: false, has_crc: true,
+        channel_mode: .Stereo, ms_stereo: false, intensity_stereo: false,
+        copyright: false, original: true, emphasis: .None,
+        main_data_begin: 0u16, scfsi0: 0u8, scfsi1: 0u8,
+        granules: [move g_l, move g_r],
+    })?
+
+    let dec: Mp3Decoder = Mp3Decoder.new()
+    dec.set_verify_crc(true)
+    let pcm2: [f32; 1152] = [0.0f32; 1152]
+    let info2: DecodedFrame = dec.decode_frame_into(f_v2.view_of(), mut pcm2)?
+    assert info2.sample_rate_hz == 22050u32
+    assert info2.channels == 2u8
+    assert info2.samples_per_channel == 576u16
+    assert info2.pcm_len == 1152u64
+    let e2: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < 1152u64 {
+        assert pcm2[i].is_finite()
+        e2 += pcm2[i] * pcm2[i]
+        i += 1u64
+    }
+    assert e2 > 1.0e-4f32
+
+    // MPEG-2.5 11.025 kHz Mono
+    let g_m: SynthGranuleSpec = make_tone_granule(188u8, 4i32, -2i32, 7u8, 5u8)
+    g_m.scalefac_compress = 420u16 // range 1 (400..499)
+    let f_v25: Vec<u8> = build_mp3_frame(SynthFrameSpec {
+        version: .V2_5, bitrate_kbps: 32u16, sample_rate_hz: 11025u32,
+        padding: false, private_bit: false, has_crc: false,
+        channel_mode: .Mono, ms_stereo: false, intensity_stereo: false,
+        copyright: false, original: true, emphasis: .None,
+        main_data_begin: 0u16, scfsi0: 0u8, scfsi1: 0u8,
+        granules: [move g_m],
+    })?
+
+    dec.reset()
+    let pcm25: [f32; 576] = [0.0f32; 576]
+    let info25: DecodedFrame = dec.decode_frame_into(f_v25.view_of(), mut pcm25)?
+    assert info25.sample_rate_hz == 11025u32
+    assert info25.channels == 1u8
+    assert info25.samples_per_channel == 576u16
+    assert info25.pcm_len == 576u64
+}
+
+test "decode_all_skips_id3_xing_and_reset_is_deterministic" {
+    let f: Vec<u8> = build_mp3_frame(SynthFrameSpec {
+        version: .V1, bitrate_kbps: 192u16, sample_rate_hz: 44100u32,
+        padding: false, private_bit: false, has_crc: false,
+        channel_mode: .Stereo, ms_stereo: false, intensity_stereo: false,
+        copyright: false, original: true, emphasis: .None,
+        main_data_begin: 0u16, scfsi0: 0u8, scfsi1: 0u8,
+        granules: [
+            move make_tone_granule(186u8, 5i32, 2i32, 7u8, 5u8),
+            move make_tone_granule(186u8, -4i32, 3i32, 7u8, 5u8),
+            move make_tone_granule(186u8, 3i32, -2i32, 7u8, 5u8),
+            move make_tone_granule(186u8, -3i32, 2i32, 7u8, 5u8),
+        ],
+    })?
+
+    let stream: Vec<u8> = []
+    stream.push_bytes(build_id3v2_tag(3u8, 0u8, 0u8, [0x41u8, 0x42u8]).view_of())
+    stream.push_bytes(build_xing_frame(192u16, 44100u32, .Stereo, false, 3u32, 1878u32, 90u32, 576u16, 1024u16)?.view_of())
+    stream.push_bytes(f.view_of())
+    stream.push_bytes(f.view_of())
+    stream.push_bytes(f.view_of())
+    stream.push_bytes(build_id3v1_tag([0x41u8], [0x42u8]).view_of())
+
+    let audio: DecodedAudio = decode_all(stream.view_of())?
+    assert audio.sample_rate_hz == 44100u32
+    assert audio.channels == 2u8
+    assert audio.frame_count == 3u64
+    assert audio.pcm.len() == 3u64 * 2304u64
+
+    // Decode twice with reset() -> bit-for-bit identical PCM.
+    let dec: Mp3Decoder = Mp3Decoder.new()
+    let p1: [f32; 2304] = [0.0f32; 2304]
+    let p2: [f32; 2304] = [0.0f32; 2304]
+    let _ = dec.decode_frame_into(f.view_of(), mut p1)?
+    dec.reset()
+    let _ = dec.decode_frame_into(f.view_of(), mut p2)?
+    let i: u64 = 0u64
+    while i < 2304u64 {
+        assert p1[i].to_bits() == p2[i].to_bits()
+        i += 1u64
+    }
+}
+
+test "decoder_error_paths_buffer_too_small_crc_and_reservoir_underflow" {
+    let f: Vec<u8> = build_mp3_frame(SynthFrameSpec {
+        version: .V1, bitrate_kbps: 128u16, sample_rate_hz: 44100u32,
+        padding: false, private_bit: false, has_crc: true,
+        channel_mode: .Stereo, ms_stereo: false, intensity_stereo: false,
+        copyright: false, original: true, emphasis: .None,
+        main_data_begin: 0u16, scfsi0: 0u8, scfsi1: 0u8,
+        granules: [
+            move SynthGranuleSpec.silent(150u8),
+            move SynthGranuleSpec.silent(150u8),
+            move SynthGranuleSpec.silent(150u8),
+            move SynthGranuleSpec.silent(150u8),
+        ],
+    })?
+
+    let dec: Mp3Decoder = Mp3Decoder.new()
+    // Buffer too small
+    let small: [f32; 100] = [0.0f32; 100]
+    assert (try dec.decode_frame_into(f.view_of(), mut small)) is .Err(.BufferTooSmall { .. })
+
+    // Strict CRC error
+    dec.set_verify_crc(true)
+    let corrupt: Vec<u8> = f.clone()
+    corrupt[4u64] = corrupt[4u64] ^ 0xffu8
+    let ok_buf: [f32; 2304] = [0.0f32; 2304]
+    assert (try dec.decode_frame_into(corrupt.view_of(), mut ok_buf)) is .Err(.CrcMismatch { .. })
+
+    // Reservoir underflow on first frame (main_data_begin > 0 when reservoir is empty)
+    let under: Vec<u8> = build_mp3_frame(SynthFrameSpec {
+        version: .V1, bitrate_kbps: 128u16, sample_rate_hz: 44100u32,
+        padding: false, private_bit: false, has_crc: false,
+        channel_mode: .Mono, ms_stereo: false, intensity_stereo: false,
+        copyright: false, original: true, emphasis: .None,
+        main_data_begin: 32u16, scfsi0: 0u8, scfsi1: 0u8,
+        granules: [move SynthGranuleSpec.silent(150u8), move SynthGranuleSpec.silent(150u8)],
+    })?
+    dec.reset()
+    dec.set_verify_crc(false)
+    assert (try dec.decode_frame_into(under.view_of(), mut ok_buf)) is .Err(.ReservoirUnderflow)
+}
+
+test "hybrid_imdct36_long_start_stop_matches_iso_formula" {
+    let kinds: [BlockType; 3] = [.Long, .Start, .Stop]
+    let win_ids: [u64; 3] = [0u64, 1u64, 3u64]
+    let k: u64 = 0u64
+    while k < 3u64 {
+        let samples: [f32; 576] = [0.0f32; 576]
+        let overlap: [f32; 576] = [0.0f32; 576]
+        let m: u64 = 0u64
+        while m < 18u64 {
+            samples[m] = ((m.to_i32() - 9i32).to_f32()) * 0.07f32
+            m += 1u64
+        }
+        hybrid_synthesis(kinds[k], mut overlap, mut samples)
+
+        let p: u64 = 0u64
+        while p < 36u64 {
+            let sum: f64 = 0.0f64
+            let j: u64 = 0u64
+            while j < 18u64 {
+                let xj: f64 = ((j.to_i32() - 9i32).to_f64()) * 0.07f64
+                let ang: f64 = (std.f64.PI / 72.0f64) * (2u64 * p + 19u64).to_f64() * (2u64 * j + 1u64).to_f64()
+                sum += xj * std.f64.cos(ang)
+                j += 1u64
+            }
+            let expected: f32 = (sum * IMDCT_WIN[win_ids[k] * 36u64 + p].to_f64()).to_f32()
+            let got: f32 = if p < 18u64 { samples[p] } else { overlap[p - 18u64] }
+            assert abs_f32(got - expected) < 1.0e-5f32
+            p += 1u64
+        }
+        k += 1u64
+    }
+}
