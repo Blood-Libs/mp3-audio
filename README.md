@@ -1,8 +1,18 @@
 # `mp3_audio` — Pure Blood ISO/IEC 11172-3 & 13818-3 MP3 Audio Decoder
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/mp3-audio@v0.1.0 --name mp3_audio` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/mp3-audio/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/mp3-audio/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/mp3-audio@v0.1.0 --name mp3_audio`
+> **Docs & Benchmarks:** [blood-libs.github.io/mp3-audio/](https://blood-libs.github.io/mp3-audio/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Media, Audio & Layout
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 10.135 ms | 16.081 ms | **Blood 1.59× faster** |
+| WASM32 `Oz` gz | 22.9 KiB | 32.8 KiB | -30% |
+| Native ELF / RSS | 245.7 KiB / 1912 KiB | 376.7 KiB / 2936 KiB | -35% ELF |
+| LLVM Tests | 31/31 passed (0.90s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Clean-room, zero-allocation-per-frame **ISO/IEC 11172-3 (MPEG-1 Audio Layer III)** and
 **ISO/IEC 13818-3 (MPEG-2 / MPEG-2.5 Audio Layer III)** frame parser, stream prober,
